@@ -54,7 +54,9 @@ export default {
     if (ttlValue === "none") return;
 
     const detectedTier = ctx.meta?._ttlTier || "1h";
-    const ttlParam = ttlValue === "5m" || detectedTier === "5m" ? "5m" : "1h";
+    // false only when ttl-tier-detect ran and found no explicit 1h; undefined keeps the old 1h fill.
+    const unmarked = ctx.meta?._ttlExplicit1h === false;
+    const ttlParam = ttlValue === "5m" || detectedTier === "5m" || unmarked ? "5m" : "1h";
 
     // The API 400s on a 1h block after a 5m one (system, messages): a bare marker takes 1h when a 1h block follows it.
     let seen1h = false;

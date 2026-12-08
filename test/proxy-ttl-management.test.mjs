@@ -364,3 +364,21 @@ test("ttl-management: the remembered subagent ids are bounded, oldest evicted fi
     assert.deepEqual(ttlsInOrder(newest.body), ["5m", "5m"], "newest id is still remembered");
   });
 });
+
+// --- unmarked requests (ttl-tier-detect found no explicit 1h) ---
+
+test("ttl-management: _ttlExplicit1h=false + default env → all blocks get 5m", async () => {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: undefined }, async (mod) => {
+    const ctx = mainCtx({ _ttlTier: "1h", _ttlExplicit1h: false });
+    await mod.onRequest(ctx);
+    assert.equal(ctx.body.system[0].cache_control.ttl, "5m");
+  });
+});
+
+test("ttl-management: _ttlExplicit1h=true + default env → all blocks get 1h", async () => {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: undefined }, async (mod) => {
+    const ctx = mainCtx({ _ttlTier: "1h", _ttlExplicit1h: true });
+    await mod.onRequest(ctx);
+    assert.equal(ctx.body.system[0].cache_control.ttl, "1h");
+  });
+});

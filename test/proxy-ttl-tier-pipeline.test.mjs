@@ -168,10 +168,10 @@ test("[pipeline #19] ttl=5m on relocatable <skills> block (stripped by fresh-ses
 
 // --- Test #20: pure-1h payload (negative case) ---
 
-test("[pipeline #20] no 5m markers anywhere → _ttlTier='1h' and all blocks injected with 1h", async () => {
+test("[pipeline #20] main asks 1h explicitly, no 5m markers → _ttlTier='1h' and all blocks injected with 1h", async () => {
   const body = {
     system: [
-      { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
+      { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral", ttl: "1h" } },
     ],
     messages: [
       {
@@ -251,4 +251,63 @@ test("[pipeline #22] CACHE_FIX_TTL_MAIN=1h + detected 5m → blocks injected wit
   const lastBlock = lastMsg.content[lastMsg.content.length - 1];
   assert.deepEqual(lastBlock.cache_control, { type: "ephemeral", ttl: "5m" },
     "auto-detection must upgrade explicit 1h-env to 5m when payload shows 5m markers");
+});
+
+// --- Requests that name no ttl get 5m; an explicit 1h survives normalize ---
+
+test("[pipeline #23] main's explicit 1h on a user-message marker (stripped by normalize) → message marker stays 1h", async () => {
+  const body = {
+    system: [
+      { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral", ttl: "1h" } },
+    ],
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "older turn", cache_control: { type: "ephemeral", ttl: "1h" } },
+          { type: "text", text: "latest turn" },
+        ],
+      },
+    ],
+  };
+
+  const ctx = await loadAndRun(body);
+
+  assert.equal(ctx.meta._ttlExplicit1h, true);
+  const msg = ctx.body.messages[0];
+  assert.equal(msg.content[0].cache_control, undefined, "normalize stripped the original marker");
+  assert.deepEqual(msg.content[1].cache_control, { type: "ephemeral", ttl: "1h" });
+  assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "1h" });
+});
+
+test("[pipeline #24] workflow-subagent-shaped request with no ttl anywhere → all blocks injected with 5m", async () => {
+  const body = {
+    system: [
+      { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude.", cache_control: { type: "ephemeral" } },
+    ],
+    messages: [
+      {
+        role: "user",
+        content: [{ type: "text", text: "Run the step", cache_control: { type: "ephemeral" } }],
+      },
+    ],
+  };
+
+  const ctx = await loadAndRun(body);
+
+  assert.equal(ctx.meta._ttlTier, "1h", "no 5m marker was present");
+  assert.equal(ctx.meta._ttlExplicit1h, false);
+  assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "5m" });
+  assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "5m" });
+});
+
+test("[pipeline #25] CACHE_FIX_TTL_MAIN=none + no ttl anywhere → still no ttl injected", async () => {
+  const body = {
+    system: [{ type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
+    messages: [{ role: "user", content: [{ type: "text", text: "Hi", cache_control: { type: "ephemeral" } }] }],
+  };
+
+  const ctx = await loadAndRun(body, { CACHE_FIX_TTL_MAIN: "none" });
+
+  assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral" });
 });
