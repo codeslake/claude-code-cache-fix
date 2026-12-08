@@ -298,7 +298,7 @@ test("[pipeline #24] workflow-subagent-shaped request with no ttl anywhere → a
   assert.equal(ctx.meta._ttlTier, "1h", "no 5m marker was present");
   assert.equal(ctx.meta._ttlExplicit1h, false);
   assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "5m" });
-  assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "5m" });
+  assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "5m" });  assert.equal(ctx.meta._ttlSent, "5m", "usage-log reads this as ttl_tier");
 });
 
 test("[pipeline #25] CACHE_FIX_TTL_MAIN=none + no ttl anywhere → still no ttl injected", async () => {

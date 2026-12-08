@@ -1425,3 +1425,32 @@ test("retention: onStreamEvent prunes once per process, without awaiting it", as
     assert.equal(state(), "old", "a second write inside 24 h does not prune again");
   });
 });
+
+test("extended e2e: ttl-management filled 5m on a 1h-tier request → row reports the 5m actually sent", async () => {
+  const mod = await freshExt();
+  const dir = await newTmp();
+  const path = join(dir, "usage.jsonl");
+  process.env.CACHE_FIX_USAGE_LOG = path;
+  process.env.CACHE_FIX_USAGE_LOG_EXTENDED = "on";
+  try {
+    const ctx = {
+      meta: { _ttlTier: "1h", _ttlSent: "5m" },
+      body: {},
+      event: mkMessageStart(),
+      telemetry: {},
+      responseHeaders: mkHeaders(),
+    };
+    await mod.default.onRequest(ctx);
+    await mod.default.onResponseStart(ctx);
+    await mod.default.onStreamEvent(ctx);
+    ctx.event = { type: "message_delta", usage: { output_tokens: 100 } };
+    await mod.default.onStreamEvent(ctx);
+
+    const row = JSON.parse((await readFile(path, "utf8")).split("\n").filter(Boolean)[0]);
+    assert.equal(row.ttl_tier, "5m");
+  } finally {
+    delete process.env.CACHE_FIX_USAGE_LOG;
+    delete process.env.CACHE_FIX_USAGE_LOG_EXTENDED;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

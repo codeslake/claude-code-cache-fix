@@ -490,10 +490,10 @@ export default {
       const requestedModel = ctx.telemetry?.requestedModel || undefined;
       const requestId = extractRequestId(ctx.responseHeaders || {});
       const workflowAgent = ctx.meta?._workflowAgentId || undefined;
-      // ttl_tier source: ttl-tier-detect.mjs (order 75) sets _ttlTier on every
-      // request. It runs before usage-log (order 650), so the value is present
-      // by the time we assemble. assembleRecord re-validates the shape.
-      const ttlTier = ctx.meta?._ttlTier;
+      // ttl_tier source: the ttl ttl-management (order 500) filled, else the tier
+      // ttl-tier-detect (order 75) saw on input. Both run before usage-log
+      // (order 650). assembleRecord re-validates the shape.
+      const ttlTier = ctx.meta?._ttlSent ?? ctx.meta?._ttlTier;
       // duration_ms source: our own onRequest+onResponseStart hooks above.
       // Falls back to undefined if either timing didn't fire (health-checks,
       // non-streaming request paths); assembleRecord omits the key rather than
