@@ -137,7 +137,7 @@ export const onPorts = (ports) => {
 // Shared by ours() (keyed on a registered port), stamped() (keyed on a lineage
 // marker) and the sweep's runner tag (keyed on this runner's tag, asked of the pids
 // on a port only: a marker on most of the box's fixtures must not be asked of every
-// process, each match costs a ps without /proc) --same two platforms, same two markers to read,
+// process, each match costs a ps without /proc) -- same two platforms, same two markers to read,
 // only the regex differs.
 export function byEnv(want, pids) {
   const out = [];
