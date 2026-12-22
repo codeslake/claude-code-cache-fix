@@ -102,7 +102,7 @@ export function lsofListeners(port) {
   return out.trim().split("\n").filter(Boolean).filter((p) => OURS.test(cmdOf(p)));
 }
 
-// onPort() over a whole set of ports, for a file's after() sweep: ONE lsof, not one
+// onPort() over a whole set of ports, for a file's after() sweep: ONE lsof without /proc, not one
 // per port. Port 0 is a proxy told to pick its own, never a port to sweep, so it is
 // dropped, and an empty set must not reach lsof or ours(): `Number([]) === 0` would
 // match a proxy that was given port 0.
@@ -137,7 +137,7 @@ export const onPorts = (ports) => {
 // Shared by ours() (keyed on a registered port), stamped() (keyed on a lineage
 // marker) and the sweep's runner tag (keyed on this runner's tag, asked of the pids
 // on a port only: a marker on most of the box's fixtures must not be asked of every
-// process, each match costs a ps) -- same two platforms, same two markers to read,
+// process, each match costs a ps without /proc) --same two platforms, same two markers to read,
 // only the regex differs.
 export function byEnv(want, pids) {
   const out = [];
