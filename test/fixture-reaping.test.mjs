@@ -1,7 +1,7 @@
 // A FIXTURE THAT STOPPED LISTENING IS STILL A FIXTURE.
 //
 // Every held-port/handover case sweeps its ports through listeners(), which is
-// `lsof -sTCP:LISTEN`. That finds a process only while it HOLDS THE LISTEN — and
+// a LISTEN probe. That finds a process only while it HOLDS THE LISTEN — and
 // the standby's whole job is to hand the listen on and keep carrying the
 // address. After a handover it is a live process that no sweep can see.
 //
@@ -22,11 +22,60 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { freePort, listeners, onPorts, ours } from "./proc-helpers.mjs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cmdOf, freePort, listeners, lsofListeners, onPorts, ours } from "./proc-helpers.mjs";
 
+// Resolves to the first line a child prints, so no case sleeps to wait for it.
+const firstLine = (kid) => new Promise((resolve, reject) => {
+  kid.stdout.once("data", (d) => resolve(String(d).trim()));
+  kid.once("exit", (code) => reject(new Error(`child exited ${code} before it listened`)));
+});
 
 describe("fixture reaping", () => {
+  it("probes listeners and command lines without a subprocess where /proc exists",
+     { skip: !existsSync("/proc/net/tcp") && "no /proc on this host" }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccf-probe-"));
+    mkdirSync(join(dir, "bin"), { recursive: true });
+    // Two listening processes: one whose path matches OURS, one that does not.
+    const server = `require("node:net").createServer().listen(0, "127.0.0.1", ` +
+      `function () { console.log(this.address().port); });`;
+    const script = join(dir, "bin", "listener.mjs");
+    writeFileSync(script,
+      `import { createRequire } from "node:module";\n` +
+      `const require = createRequire(import.meta.url);\n${server}\n`);
+    const stdio = ["ignore", "pipe", "ignore"];
+    const kid = spawn(process.execPath, [script], { stdio });
+    const stranger = spawn(process.execPath, ["-e", server], { stdio });
+    const path = process.env.PATH;
+    try {
+      const [port, theirs] = (await Promise.all([firstLine(kid), firstLine(stranger)])).map(Number);
+      const free = await new Promise((r) => {
+        const s = net.createServer();
+        s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); });
+      });
+
+      // An empty directory as PATH: neither lsof nor ps can be started.
+      process.env.PATH = dir;
+      const got = listeners(port);
+      const cmd = cmdOf(kid.pid);
+      const none = listeners(free);
+      const foreign = listeners(theirs);
+      process.env.PATH = path;
+
+      assert.deepEqual(got, [String(kid.pid)]);
+      assert.equal(cmd, `${process.execPath} ${script}`);
+      assert.deepEqual(none, []);
+      assert.deepEqual(foreign, [], "a listener that does not match OURS was returned");
+      assert.deepEqual(lsofListeners(port), got);
+      assert.deepEqual(lsofListeners(free), []);
+    } finally {
+      process.env.PATH = path;
+      kid.kill("SIGKILL");
+      stranger.kill("SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("finds a fixture that is no longer listening", async () => {
     assert.equal(typeof ours, "function",
       "proc-helpers exports no ours() — cleanup can still only see listeners, and a " +
@@ -82,7 +131,7 @@ describe("fixture reaping", () => {
     const path = process.env.PATH;
     process.env.PATH = `${dir}:${path}`;
     try {
-      assert.deepEqual(listeners(1), [String(kid.pid)]);
+      assert.deepEqual(lsofListeners(1), [String(kid.pid)]);
     } finally {
       process.env.PATH = path;
       kid.kill("SIGKILL");
@@ -118,6 +167,7 @@ describe("fixture reaping", () => {
       const stranger = await start([outside], { CACHE_FIX_HELD_PORT: String(outside) }); // ours, outside the set
       const zero = await start([], { CACHE_FIX_PROXY_PORT: "0" });          // ours, given port 0
       assert.deepEqual(listeners([a, b, c]), [listening]);
+      assert.deepEqual(lsofListeners([a, b, c]), [listening]);
       assert.deepEqual(onPorts([0, a, b, c]).sort(), [listening, standby].sort(),
         `onPorts must find the listener and the listen-less standby, and neither pid ${stranger} (port outside the set) nor ${zero} (port 0)`);
     } finally {
@@ -142,6 +192,8 @@ describe("fixture reaping", () => {
     try {
       assert.deepEqual(onPorts([]), []);
       assert.deepEqual(onPorts([0]), []);
+      assert.deepEqual(lsofListeners([]), []);
+      assert.deepEqual(listeners([]), []);
     } finally {
       process.env.PATH = path;
       kid.kill("SIGKILL");
