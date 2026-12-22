@@ -104,12 +104,10 @@ test("a record whose port still has a listener is kept however old it is", async
   }
 });
 
-// Port 0 is what a caller's `let port = 0` carries before freePort() assigns it,
-// and its finally sweeps whatever sweepTargets() returns. The marker ours() reads is
-// CACHE_FIX_PROXY_PORT, which a proxy child legitimately carries as 0 when it
-// inherits the holder's listening fd -- so a throw above the assignment aims
-// the sweep at the operator's live proxy. Measured on this host: 7 processes,
-// one of them the deployed ~/.local/share/cache-fix-fork/proxy/server.mjs.
+// Port 0 is the "assign me one" value, and a proxy child that inherits the holder's
+// listening fd carries CACHE_FIX_PROXY_PORT=0. onPorts() drops port 0, a guard so a
+// sweep given one selects nothing. sweepTargets() also asks for this runner's lineage
+// or our own child; the stub is our own child, so this case can fail.
 test("sweepTargets([0]) selects nothing, and still selects on a real port", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ccf-onport0-"));
   const kids = [];
