@@ -453,9 +453,9 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {}, port: ta
     // SIGHUP, not SIGTERM: SIGTERM is the signal that means "hand the socket on",
     // so it would breed the next successor and this loop would never drain.
     for (let i = 0; i < 5 && !process.env.CCF_TEST_NO_REAP; i++) {
-      // THROUGH THIS CASE'S MARKER. freePort() hands the same number out again
-      // once the OS recycles it, so "whoever listens on my port" can be a
-      // NEIGHBOUR's live launcher — measured: reaping by port alone killed the
+      // THROUGH THIS CASE'S MARKER. freePort() can hand a neighbouring file the
+      // same number, so "whoever listens on my port" can be a
+      // NEIGHBOUR's live launcher: measured, reaping by port alone killed the
       // holder in "gives the port up when the proxy never starts" mid-run, and it
       // went red having spawned 4 of the 5 proxies it counts. The runner's lineage
       // does not tell them apart: every case of this file carries it.
@@ -473,9 +473,8 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {}, port: ta
 // one refusal is fatal for good, keeps reaching it.
 // A NEIGHBOUR ON OUR PORT IS NOT OURS TO SIGNAL.
 //
-// freePort() BINDS 0, READS THE NUMBER, THEN CLOSES, so the port is unowned from
-// that moment and the OS hands it out again — measured, two processes each
-// taking 3000 ephemeral ports collided on 855 of ~2400 distinct ones. node:test
+// freePort() BINDS A NUMBER AND CLOSES IT, so the port is unowned from that
+// moment and another process can draw or bind it. node:test
 // runs FILES concurrently in their own processes, so the thing that took our
 // number can be another RUNNER, and several of them listen in-process. Every
 // sweep in this file starts from listeners() and turns what it keeps into

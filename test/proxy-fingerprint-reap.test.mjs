@@ -238,24 +238,24 @@ test("a stale record is removed, and anything a live holder may still own is kep
   try {
     const stalePort = await freePort();
     const stale = join(dir, `cache-fix-proxy-${stalePort}.sha256`);
-    // Fixed numbers, below the ephemeral floor so they cannot collide with the
+    // Fixed numbers, below freePort()'s floor so they cannot collide with the
     // derived one above: none of these four reaches portFree, so only the name
     // has to be distinct.
-    const fresh = join(dir, "cache-fix-proxy-30002.sha256");
+    const fresh = join(dir, "cache-fix-proxy-9002.sha256");
     // A holder that merely lives long: nothing republishes, so its mtime is its
     // launch time and a short gate would reap a live proxy's own record.
-    const longLived = join(dir, "cache-fix-proxy-30003.sha256");
+    const longLived = join(dir, "cache-fix-proxy-9003.sha256");
     // Just inside the gate: pins the number, not merely its sign.
-    const nearGate = join(dir, "cache-fix-proxy-30005.sha256");
+    const nearGate = join(dir, "cache-fix-proxy-9005.sha256");
     // A concurrent launcher's in-flight write. publishFingerprint writes
     // `<record>.<pid>` and renames; that name carries RECORD_PREFIX, so only the
     // suffix check stands between this reaper and someone else's pending rename.
     // Left FRESH, because that is the only state a pending rename is ever in.
-    const inflight = join(dir, "cache-fix-proxy-30006.sha256.99999");
+    const inflight = join(dir, "cache-fix-proxy-9006.sha256.99999");
     // The same name over the gate. A rename pends for microseconds, so at eight
     // days it is a crashed publish -- and the suffix test skips it forever, so
     // nothing in this file or any other ever collects it.
-    const abandoned = join(dir, "cache-fix-proxy-30007.sha256.99998");
+    const abandoned = join(dir, "cache-fix-proxy-9007.sha256.99998");
     // Ends in .sha256 on purpose: with any other suffix endsWith() alone saves
     // it and an empty prefix would pass.
     const alien = join(dir, "cache-fix-ca-scratch-keepme.sha256");
@@ -277,14 +277,14 @@ test("a stale record is removed, and anything a live holder may still own is kep
 
     const left = readdirSync(dir).sort();
     assert.ok(!left.includes(`cache-fix-proxy-${stalePort}.sha256`), `the stale record survived: ${left}`);
-    assert.ok(left.includes("cache-fix-proxy-30002.sha256"), `the fresh record was removed: ${left}`);
-    assert.ok(left.includes("cache-fix-proxy-30003.sha256"),
+    assert.ok(left.includes("cache-fix-proxy-9002.sha256"), `the fresh record was removed: ${left}`);
+    assert.ok(left.includes("cache-fix-proxy-9003.sha256"),
               `a 3-day-old record was reaped: a holder up that long loses its own record — ${left}`);
-    assert.ok(left.includes("cache-fix-proxy-30005.sha256"),
+    assert.ok(left.includes("cache-fix-proxy-9005.sha256"),
               `a 6-day-old record was reaped: the gate is shorter than 7 days — ${left}`);
-    assert.ok(left.includes("cache-fix-proxy-30006.sha256.99999"),
+    assert.ok(left.includes("cache-fix-proxy-9006.sha256.99999"),
               `the reaper took a concurrent launcher's pending write — ${left}`);
-    assert.ok(!left.includes("cache-fix-proxy-30007.sha256.99998"),
+    assert.ok(!left.includes("cache-fix-proxy-9007.sha256.99998"),
               `an eight-day-old <record>.<pid> survived: no reaper anywhere collects it — ${left}`);
     assert.ok(left.includes("cache-fix-ca-scratch-keepme.sha256"),
               `the reaper took a name that is not its own: ${left}`);
