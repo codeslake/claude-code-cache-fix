@@ -204,6 +204,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
         "content-type: application/json\r\nx-fixture: hang\r\ncontent-length: 2\r\n\r\n{}"));
       c.on("data", (d) => { firstLine = firstLine ?? String(d).split("\r\n")[0]; });
       c.on("error", (e) => (connErr = connErr || e.code));
+      const cClosed = new Promise((r) => c.once("close", r));
 
       // The live streaming request, already delivering bytes.
       let chunks = 0, outcome = null;
@@ -243,11 +244,6 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
         `the forced close miscounted the mix of a mid-response and a never-answered ` +
         `request; stderr was:\n${err}`);
 
-      assert.ok(firstLine === null || !/^HTTP\/1\.[01] 2\d\d/.test(firstLine),
-        `the shutdown answered a never-started response with ${JSON.stringify(firstLine)} — ` +
-        `an empty 200 is indistinguishable from a real one, so the client keeps it ` +
-        `instead of retrying`);
-
       assert.match(err, /routes: \/v1\/messages=2/,
         `the cut line does not name what it cut; stderr was:\n${err}`);
       assert.doesNotMatch(err, /SHOULD-NOT-APPEAR/,
@@ -263,6 +259,14 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       assert.equal(outcome, "FIN",
         `the forced shutdown reset the connection (${outcome}); a client that ` +
         `already had every byte reads that as ECONNRESET and throws the data away`);
+
+      // A null firstLine passes only once `c` has closed: before that, a reply
+      // may still be on its way.
+      await withDeadline(cClosed, 5_000, proc, "premise: the never-answered client socket did not close");
+      assert.ok(firstLine === null || !/^HTTP\/1\.[01] 2\d\d/.test(firstLine),
+        `the shutdown answered a never-started response with ${JSON.stringify(firstLine)} — ` +
+        `an empty 200 is indistinguishable from a real one, so the client keeps it ` +
+        `instead of retrying`);
     } finally {
       try { proc.kill("SIGKILL"); } catch {}
       try { c?.destroy(); } catch {}
@@ -602,6 +606,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       await exited;
       const elapsed = Date.now() - t0;
       c.destroy();
+      await stderrEnd(proc);
 
       assert.ok(elapsed < 20_000,
         `the handover drain took ${elapsed}ms against a 1500ms stall window and a ` +
@@ -1142,6 +1147,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       await new Promise((r) => setTimeout(r, 800));
       proc.kill("SIGUSR2");             // upstream is still thinking
       await exited.catch(() => {});
+      await stderrEnd(proc);
 
       // PREMISES, both implementation-independent. Without them a fixture whose
       // request never reached the proxy passes on the assertion below.
@@ -1644,8 +1650,10 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
 
       await new Promise((r) => setTimeout(r, 600));   // let it go quiet
+      const exited = exitOf(proc);
       proc.kill("SIGTERM");
-      await new Promise((r) => proc.once("exit", r));
+      await exited;
+      await stderrEnd(proc);
 
       const line = stderr().match(/shutdown: forcing close.*/)?.[0] ?? "";
       // PRECONDITION: the fixture must actually reach a backstop, not a stall end.
@@ -1742,11 +1750,11 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
   // the holder now settles on the release announcement instead of on this
   // process's exit; before that, patience here was downtime and the ceiling was
   // buying something real (120s against a 90s TimeoutStopSec took restart
-  // downtime 5.0s -> 53.9s). The standalone half of the pair is "exits 0 via
-  // the watchdog, ending an in-flight response with FIN not RST" above — it
-  // already proves a live SSE reply is severed on the 5s ceiling with no
-  // holder; delete either that case's `elapsed >= 4500` proof or this one and
-  // the pair fails.
+  // downtime 5.0s -> 53.9s). The standalone half of the pair is "does not
+  // fabricate a 200 for a request that never got headers, never writes a query
+  // string, and ends a live reply with FIN not RST" above, which already proves a
+  // live SSE reply is severed on the 5s ceiling with no holder; delete either
+  // that case's `elapsed >= 4500` proof or this one and the pair fails.
   it("a stop under a live holder waits for a reply instead of severing it", async () => {
     const upstream = http.createServer((q, r) => {
       q.resume();
@@ -1875,7 +1883,10 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
     //
     // That number is what the supervised arm's cost is argued from, and the
     // sample behind it is four terminations. This makes every stop report it.
+    let received;
+    const arrived = new Promise((r) => (received = r));
     const upstream = http.createServer((q, r) => {
+      received();
       q.resume();
       r.writeHead(200, { "content-type": "application/json" });
       setTimeout(() => { try { r.end(JSON.stringify({ ok: true })); } catch {} }, 500);
@@ -1899,9 +1910,12 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
 
       // Signal while the reply is still owed; it finishes well inside the 5s
       // budget, so the drain ends CLEAN with something having been at risk.
-      await new Promise((r) => setTimeout(r, 150));
+      await withDeadline(arrived, 10_000, proc,
+        "premise: nothing was owed to signal about, the upstream did not receive the request");
+      const exited = exitOf(proc);
       proc.kill("SIGTERM");
-      await new Promise((r) => proc.once("exit", r));
+      await exited;
+      await stderrEnd(proc);
 
       const err = stderr();
       const line = err.match(/shutdown: drained.*/)?.[0] ?? "";
@@ -2049,8 +2063,10 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       assert.ok(Date.now() - lastAt < 2_000,
         "premise: the fixture stopped streaming on its own, so there is a real silence");
 
+      const exited = exitOf(proc);
       proc.kill("SIGTERM");
-      await new Promise((r) => proc.once("exit", r));
+      await exited;
+      await stderrEnd(proc);
 
       const line = stderr().match(/shutdown: forcing close.*/)?.[0] ?? "";
       assert.ok(line, `no forced-close line at all. stderr:\n${stderr()}`);
