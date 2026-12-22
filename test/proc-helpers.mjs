@@ -309,7 +309,9 @@ export const onPort = (port) =>
 // "the proxy is up" started measuring before one existed.
 export const probeHealth = (port) => new Promise((res) => {
   const r = http.get({ host: "127.0.0.1", port, path: "/health", agent: false, timeout: 8_000 },
-                     (s) => { s.resume(); s.on("end", () => res(s.statusCode === 200 ? "ok" : `ERR:${s.statusCode}`)); });
+                     // A reply cut after its headers gets only 'close'.
+                     (s) => { s.resume(); s.on("end", () => res(s.statusCode === 200 ? "ok" : `ERR:${s.statusCode}`));
+                              s.on("close", () => res("ERR:ECONNRESET")); });
   r.on("error", (e) => res(`ERR:${e.code}`));
   // The timeout must RESOLVE, not merely fire: an unhandled one leaves the
   // request hanging and the sampler stalls on it forever.
