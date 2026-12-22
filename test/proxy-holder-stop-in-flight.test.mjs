@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { armLineage, cmdOf, freePort as takePort, listeners, privateConfigDir, reapStamped, sweepTargets } from "./proc-helpers.mjs";
+import { armLineage, cmdOf, freePort as takePort, listeners, privateConfigDir, probeHealth as probe, reapStamped, sweepTargets } from "./proc-helpers.mjs";
 import { exitWithin, withDeadline } from "./child-deadline.mjs";
 
 process.env.CLAUDE_CONFIG_DIR = privateConfigDir();
@@ -62,23 +62,10 @@ process.on("exit", reapStandbys);
 const spawnHolder = (...args) => { const h = spawn(...args); spawnedHolders.set(h.pid, args[2].env.CACHE_FIX_PROXY_PORT); return h; };
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
-// EVENT #348. See proc-helpers.mjs's armLineage()/reapStamped() and
-// proxy-held-port.test.mjs's R3 fix, same shape.
+// A standby or successor is detached and can outlive a case's own cleanup, so
+// this file also reaps by lineage: proc-helpers.mjs's armLineage()/reapStamped().
 const lineage = armLineage("proxy-holder-stop-in-flight");
 after(async () => { await reapStamped(lineage); });
-
-const probe = (port) => new Promise((res) => {
-  const r = http.get({ host: "127.0.0.1", port, path: "/health", agent: false, timeout: 8_000 },
-                     // THE STATUS, not merely a reply. A standby relay carrying
-                     // this address answers 503 on purpose, and a fixture that
-                     // took any response for "the proxy is up" started measuring
-                     // 1.3s before one existed.
-                     (s) => { s.resume(); s.on("end", () => res(s.statusCode === 200 ? "ok" : `ERR:${s.statusCode}`)); });
-  r.on("error", (e) => res(`ERR:${e.code}`));
-  // The timeout must RESOLVE, not merely fire: an unhandled one leaves the
-  // request hanging and the sampler stalls on it forever.
-  r.on("timeout", () => { r.destroy(); res("ERR:ETIMEDOUT"); });
-});
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // The first truthy answer of `fn` within `ms`, polled; undefined when it never came.

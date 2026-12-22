@@ -86,13 +86,13 @@ async function freePort() {
   return p;
 }
 
-// The wait for the 200 after a self-heal. supervised() turns true once the new
-// holder's proxy or gap relay LISTENS (the holder's own handle is bound and
-// never listens). Before that the port may refuse, after it never. The gap relay
-// answers 503 on purpose until the proxy takes the port, so that alone is waited
-// past. A refusal, reset or timeout is returned at once and fails the case: from
-// supervised() on, 10 self-heals at load 108 to 233 gave 6,083 probes and every
-// one was a 200.
+// The wait for the 200 after a self-heal. The orphaned proxy hands the new holder
+// its listening socket as fd 3, and the holder adopts it without binding. So
+// supervised() can turn true on the holder alone, before a proxy or gap relay of
+// its own serves: the socket stays listening, so the port does not refuse, and the
+// orphan keeps serving meanwhile. The gap relay answers 503 on purpose until the
+// proxy takes the port, so that alone is waited past. A refusal, reset or timeout
+// is returned at once and fails the case.
 async function past503(get, budgetMs) {
   const until = Date.now() + budgetMs;
   let after = await get();

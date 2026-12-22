@@ -14,8 +14,8 @@ import { HOP_ENV, armLineage, freePort, reapStamped, sweepTargets } from "./proc
 
 const LAUNCHER = fileURLToPath(new URL("../bin/claude-via-proxy.mjs", import.meta.url));
 const SRC = readFileSync(LAUNCHER, "utf-8");
-// EVENT #348. See proc-helpers.mjs's armLineage()/reapStamped() and
-// proxy-held-port.test.mjs's R3 fix, same shape.
+// A standby or successor is detached and can outlive a case's own cleanup, so
+// this file also reaps by lineage: proc-helpers.mjs's armLineage()/reapStamped().
 const lineage = armLineage("proxy-fingerprint-reap");
 after(async () => { await reapStamped(lineage); });
 

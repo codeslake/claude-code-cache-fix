@@ -221,10 +221,10 @@ export function killStamped(marker) {
 // ARM A FILE'S LINEAGE, ONE CALL. `=`, not `||=`: this module has already set
 // CACHE_FIX_TEST_LINEAGE to the runner's `sweep-<pid>` tag when it loaded
 // (below), so `||=` would keep that and the file's own marker would never be
-// set. Installs the synchronous exit-time SIGKILL backstop over it (see the
-// note this replaces in proxy-held-port.test.mjs: `after()` is async and can
-// be skipped by a crash before teardown) and returns the marker so the
-// caller can also `await reapStamped(marker)` from its own async teardown.
+// set. Installs the synchronous exit-time SIGKILL backstop over it (`after()`
+// is async and can be skipped by a crash before teardown) and returns the
+// marker so the caller can also `await reapStamped(marker)` from its own async
+// teardown.
 export function armLineage(name) {
   const marker = process.env.CACHE_FIX_TEST_LINEAGE = `${name}-${process.pid}`;
   process.on("exit", () => killStamped(marker));

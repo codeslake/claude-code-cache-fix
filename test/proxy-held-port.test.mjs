@@ -61,18 +61,6 @@ function classify(body) {
   return OUTAGE.RESET;
 }
 
-// 200, or a string classify() can read. A bare status code or a bare e.code is
-// neither: classify() answers null for both, so the refusal count they feed is
-// empty whatever the holder does.
-const health = (port) => new Promise((res) => {
-  http.get({ host: "127.0.0.1", port, path: "/health", timeout: 3_000 }, (r) => {
-    let b = "";
-    r.setEncoding("utf8");
-    r.on("data", (d) => { b += d; });
-    r.on("end", () => res(r.statusCode === 200 ? 200 : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
-  }).on("error", (e) => res(`ERR:${e.code}`));
-});
-
 // THE ONE TEST FOR "the holder is up", because 200 alone does not say who
 // answered. takePort() releases the port before the launcher binds it and a
 // sibling's freePort() can draw the same number, so what it stands up there can
@@ -291,19 +279,6 @@ describe("held port (CACHE_FIX_HOLD_PORT)", { concurrency: CONCURRENCY }, () => 
     assert.equal(classify(200), null);
     assert.equal(classify("ERR:ECONNREFUSED"), OUTAGE.REFUSED);
     assert.equal(classify("ECONNRESET"), null, "no ERR: prefix means it is not ours to classify");
-  });
-
-  // AND THE FORCED-KILL PROBE MUST SPEAK IT. That case counts refusals with
-  // classify(), which reads nothing but an ERR: prefix, so a probe resolving a
-  // bare code makes the count empty whatever the holder does and the bound it
-  // asserts cannot fail.
-  //
-  // Port 1 rather than a released one: it needs root to bind, so no fixture here
-  // or in a neighbouring file can be holding it, and this case allocates nothing
-  // that the OS could hand to a launcher about to bind.
-  it("a probe that finds nobody home is a refusal classify can see", async () => {
-    assert.equal(classify(await health(1)), OUTAGE.REFUSED,
-                 "the forced-kill case's refusal count is empty whatever happens");
   });
 
   // 200 IS NOT READINESS, AND THE PORT IS NOT OURS UNTIL THE HOLDER HAS IT.

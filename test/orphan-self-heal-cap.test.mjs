@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
+import { withDeadline } from "./child-deadline.mjs";
 import { HOP_ENV, armLineage, cmdOf, freePort, listeners, privateConfigDir, reapStamped, stamped } from "./proc-helpers.mjs";
 
 process.env.CLAUDE_CONFIG_DIR = privateConfigDir();
@@ -133,8 +134,8 @@ async function holderDiesMidDeploy({ freeze }) {
 
     // An unfinished request body: accepted, never answered, so the drain stays open.
     held = net.connect({ host: "127.0.0.1", port });
-    await new Promise((r) => held.on("connect", r));
     held.on("error", () => {});
+    await withDeadline(new Promise((r) => held.on("connect", r)), 5_000, holder, "the held request never connected");
     held.write("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\n\r\n{");
     await new Promise((r) => setTimeout(r, 200));
 
