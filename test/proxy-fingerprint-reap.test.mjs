@@ -255,8 +255,11 @@ test("a launcher that binds reaps on the way up", { timeout: 150_000 }, async ()
     // the order proxy-held-port's own sweep documents. The stderr pipe is closed
     // because a survivor that inherited it would keep this file from exiting.
     for (const c of kids) { c.kill("SIGKILL"); c.stderr?.destroy(); }
-    for (const p of sweepTargets(ports)) { try { process.kill(Number(p), "SIGKILL"); } catch { /* gone */ } }
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      for (const p of sweepTargets(ports)) { try { process.kill(Number(p), "SIGKILL"); } catch { /* gone */ } }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 

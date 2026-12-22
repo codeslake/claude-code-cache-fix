@@ -93,8 +93,8 @@ async function freePort() {
   return p;
 }
 
-// EVENT #348. usedPorts only ever catches a port a case HANDED OUT — the
-// "asked for an ephemeral one" case below gets its port back from the kernel
+// A PORT SWEEP ALONE MISSES PROCESSES. usedPorts only ever catches a port a case
+// HANDED OUT: the "asked for an ephemeral one" case below gets its port back from the kernel
 // via CACHE_FIX_PROXY_PORT=0 and never registers it, so sweepTargets() at the bottom
 // of this file was never even asked about it, and a survivor there (measured:
 // one `bin/gap-relay.mjs` standby, ppid 1, 10s after the runner exited) went
@@ -898,14 +898,17 @@ async function withFakeProxy(serverSrc, fn, { watchMs, selfHeal = "", pick = fre
     // ever listened on, and `lsof -sTCP:LISTEN` cannot see it. It becomes
     // visible when it arms, which takes its poll plus its silence window —
     // measured, a single immediate pass left 14 of them alive across one run.
-    for (let i = 0; i < 6; i++) {
-      const held = sweepTargets([port], caseId);
-      if (i && !held.length) break;
-      for (const q of held) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
-      await new Promise((r) => setTimeout(r, 600));
+    try {
+      for (let i = 0; i < 6; i++) {
+        const held = sweepTargets([port], caseId);
+        if (i && !held.length) break;
+        for (const q of held) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    } finally {
+      await rm(failDir, { force: true, recursive: true });
+      await rm(copy, { force: true });
     }
-    await rm(failDir, { force: true, recursive: true });
-    await rm(copy, { force: true });
   }
 }
 
@@ -1392,6 +1395,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         assert.ok(!alive(),
           `the proxy (pid ${kid}) outlived its holder and was reparented — it holds an ` +
           `ephemeral port nothing will reclaim`);
+        kid = 0;   // seen gone: the number is free to be reused, so nothing below may signal it
       } finally {
         try { holder.kill("SIGKILL"); } catch {}
         // Only while still ours: the case has asserted it dead, and a gone pid can be reused.
@@ -1542,10 +1546,7 @@ exec '${real(tool)}' "$@"
         // and every run-service since unable to take it back — the port looked
         // healthy the entire time.
         const ancestry = () => {
-          let pid = 0;
-          try {
-            pid = Number(listeners(port)[0]);
-          } catch { return false; }
+          let pid = Number(listeners(port)[0]);
           for (let hop = 0; Number.isInteger(pid) && pid > 1 && hop < 4; hop++) {
             let line = "";
             try { line = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }); }
@@ -1693,8 +1694,11 @@ exec '${ps}' "$@"
         await pump;
         // SIGHUP releases and does not self-heal; the successor is nobody's child.
         for (const p of [taker, old]) p?.kill("SIGHUP");
-        for (const p of sweepTargets([port], caseId)) { try { process.kill(Number(p), "SIGHUP"); } catch {} }
-        rmSync(fault, { recursive: true, force: true });
+        try {
+          for (const p of sweepTargets([port], caseId)) { try { process.kill(Number(p), "SIGHUP"); } catch {} }
+        } finally {
+          rmSync(fault, { recursive: true, force: true });
+        }
       }
     });
 
@@ -3240,7 +3244,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 });
 });
 
-// EVENT #348, the gap-relay half (analyzer 2). This case never calls this
+// A STANDBY ON A PORT NOBODY REGISTERED. This case never calls this
 // file's freePort() — CACHE_FIX_PROXY_PORT="0" hands the address back from the
 // kernel, exactly like "hands the BOUND port downstream" above, and a case
 // that never registers its port is invisible to the file-level after() sweep
@@ -3286,20 +3290,22 @@ it("leaves a standby for the file-level sweep to find, on a port it never regist
 // instead would reach into a neighbouring file's live fixture, since node runs
 // test files concurrently in their own processes.
 after(async () => {
-  for (let i = 0; i < 6; i++) {
-    let any = false;
-    for (const q of sweepTargets(usedPorts)) {
-      try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
+  try {
+    for (let i = 0; i < 6; i++) {
+      let any = false;
+      for (const q of sweepTargets(usedPorts)) {
+        try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
+      }
+      if (!any && i) break;
+      await new Promise((r) => setTimeout(r, 700));
     }
-    if (!any && i) break;
-    await new Promise((r) => setTimeout(r, 700));
+  } finally {
+    // A SECOND SWEEP, BY LINEAGE RATHER THAN BY PORT: the "asked for
+    // an ephemeral one" case gets its bound port back from the kernel and never
+    // registers it in usedPorts, so the loop above never asks sweepTargets() about it
+    // and a standby it left behind (measured: one, ppid 1, 10s after this file's
+    // runner exited) was never swept. stamped() finds the whole lineage this
+    // file caused by env marker instead, whatever port it landed on.
+    await reapStamped(process.env.CACHE_FIX_TEST_LINEAGE);
   }
-
-  // A SECOND SWEEP, BY LINEAGE RATHER THAN BY PORT. EVENT #348: the "asked for
-  // an ephemeral one" case gets its bound port back from the kernel and never
-  // registers it in usedPorts, so the loop above never asks sweepTargets() about it
-  // and a standby it left behind (measured: one, ppid 1, 10s after this file's
-  // runner exited) was never swept. stamped() finds the whole lineage this
-  // file caused by env marker instead, whatever port it landed on.
-  await reapStamped(process.env.CACHE_FIX_TEST_LINEAGE);
 });

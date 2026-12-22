@@ -416,8 +416,11 @@ describe("a holder stop with a reply in flight", () => {
       try { reply?.req.destroy(); } catch { }
       upstream.close();
       try { holder?.kill("SIGKILL"); } catch { }
-      if (holder) await reapPort(holder.port);
-      if (pkg) rmSync(pkg, { recursive: true, force: true });
+      try {
+        if (holder) await reapPort(holder.port);
+      } finally {
+        if (pkg) rmSync(pkg, { recursive: true, force: true });
+      }
     }
   });
 });
@@ -457,8 +460,11 @@ describe("a proxy the holder spawns itself", () => {
     } finally {
       upstream.close();
       try { holder?.kill("SIGKILL"); } catch { }
-      if (holder) await reapPort(holder.port);
-      if (pkg) rmSync(pkg, { recursive: true, force: true });
+      try {
+        if (holder) await reapPort(holder.port);
+      } finally {
+        if (pkg) rmSync(pkg, { recursive: true, force: true });
+      }
     }
   });
 });

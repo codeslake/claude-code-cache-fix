@@ -1,25 +1,13 @@
-// EVENT #348. An orphaned proxy/server.mjs (self-heal on) kept spawning a NEW
-// `run-service` successor every tick forever, because its guarding
-// `setInterval`'s handle was never assigned — nothing could `clearInterval` it,
-// so the next tick re-entered and spawned again even while the previous
-// successor was still booting or had already died fighting the orphan for the
-// port. Measured on <linux-host>: 17 orphaned `run-service` daemons and 85+ orphaned
-// `bin/gap-relay.mjs` standbys, some 4-11 days old, 0 connections, owner
-// sessions long dead.
+// A proxy whose holder is SIGKILLed starts a replacement holder. It must start
+// one: a tick that keeps firing starts another on every interval, and the
+// surplus holders and their standby relays pile up long after every session has
+// gone. A predecessor still draining under a holder that already placed a
+// successor must start none, because that successor heals for itself. A spawn
+// that failed started nothing, so the next tick must try again.
 //
-// Reproduction shape lifted from `armc.sh` (analyzer 1, ledger #348): spawn one
-// holder with self-heal ON (CACHE_FIX_SELF_HEAL deleted, the default), let its
-// proxy child come up, SIGKILL the holder ONLY, then count how many times the
-// orphaned child announces "holder died; started a new one" in a fixed window
-// after the kill — analyzer 1 measured 2 in 20s from ONE orphan on a plain
-// 1000ms tick. A live successor here does not stay alive long enough to count
-// reliably (it loses the immediate port race against the orphan, which keeps
-// serving until IT decides a successor is up) — the announcement count is the
-// same signal analyzer 1 used and does not depend on that race's outcome.
-//
-// CACHE_FIX_SELF_HEAL_MS forces the tick down to 50ms — the code's own "test
-// seam" comment names this exact knob — so the re-entry window analyzer 1 saw
-// naturally at 16s is certain inside this test's budget instead of hoped for.
+// The signal is the announcement count: an extra successor may not live long
+// enough to be counted as a process. CACHE_FIX_SELF_HEAL_MS shortens the tick
+// so that a tick left running fires many times inside the window.
 import { it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -30,16 +18,15 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { HOP_ENV, armLineage, cmdOf, freePort, listeners, privateConfigDir, reapStamped } from "./proc-helpers.mjs";
+import { HOP_ENV, armLineage, cmdOf, freePort, listeners, privateConfigDir, reapStamped, stamped } from "./proc-helpers.mjs";
 
 process.env.CLAUDE_CONFIG_DIR = privateConfigDir();
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 
-// EVENT #348. See proc-helpers.mjs's armLineage()/reapStamped() and
-// proxy-held-port.test.mjs's R3 fix, same shape. armLineage() also installs
-// the synchronous exit-time SIGKILL backstop `after()` gets elsewhere — here,
-// the case's own `finally` below is async and can be skipped by a crash
+// Successors and standbys are detached, so they are reaped by lineage
+// (proc-helpers.mjs). armLineage() also installs a synchronous exit-time SIGKILL
+// backstop: each case's `finally` below is async and can be skipped by a crash
 // before it runs.
 const lineage = armLineage("orphan-cap");
 
@@ -66,9 +53,42 @@ async function until(ok, ms) {
   return seen;
 }
 
-const serving = (port) => until(async () => !(await get(port)).startsWith("ERR:"), 15_000);
+const proxyKids = (holder) => {
+  try {
+    return execFileSync("pgrep", ["-P", String(holder.pid)]).toString().trim().split("\n")
+      .map(Number).filter((p) => /server\.mjs/.test(cmdOf(p)));
+  } catch { return []; }
+};
+
+// Waits for the holder's proxy to serve and returns its pid.
+async function serving(port, holder) {
+  assert.ok(await until(async () => !(await get(port)).startsWith("ERR:"), 15_000),
+    "the holder never served, so this measures nothing");
+  const [kid] = proxyKids(holder);
+  assert.ok(kid > 1, "the holder never spawned a proxy, so this measures nothing");
+  return kid;
+}
 
 const announced = (stderr) => (stderr.match(/holder died; started a new one/g) || []).length;
+
+// The first announcement is polled for, so a busy host does not read as none. An
+// EXTRA one cannot be polled for: the window after it outlasts many 50ms ticks.
+async function countAfterKill(holder, stderr) {
+  holder.kill("SIGKILL");
+  await until(() => announced(stderr()) > 0, 15_000);
+  await new Promise((r) => setTimeout(r, 3_000));
+  return announced(stderr());
+}
+
+// Reaps the whole stamped lineage: the orphan, any successor and any standby, on
+// whichever port and whoever their parent is now.
+async function sweep(holder) {
+  holder.kill("SIGKILL");
+  await reapStamped(lineage);
+  const left = () => stamped(lineage).filter((p) => Number(p) !== process.pid);
+  await until(() => !left().length, 5_000);
+  assert.deepEqual(left(), [], "processes of this case outlived its cleanup");
+}
 
 async function startHolder(node = process.execPath, extraEnv = {}) {
   const port = await freePort();
@@ -84,38 +104,19 @@ async function startHolder(node = process.execPath, extraEnv = {}) {
   // that started the chain is gone.
   let stderr = "";
   holder.stderr.on("data", (d) => { stderr += d; });
+  holder.stdout.resume();
   return { port, holder, stderr: () => stderr };
 }
 
 it("announces a self-heal respawn at most once per orphan", async () => {
   const { port, holder, stderr } = await startHolder();
-  let kid = 0;
   try {
-    await serving(port);
-    try { kid = Number(execFileSync("pgrep", ["-P", String(holder.pid)]).toString().trim().split("\n")[0]); } catch {}
-    assert.ok(kid > 1, "the holder never spawned a proxy, so this measures nothing");
-
-    holder.kill("SIGKILL");
-
-    // A fixed window past the kill: long enough for several 50ms ticks to
-    // fire if the guard is missing, short enough to stay well under the
-    // orphan's own 30s exit ceiling so the count is not still climbing when
-    // we read it.
-    await new Promise((r) => setTimeout(r, 3_000));
-    const announcements = announced(stderr());
-    assert.equal(announcements, 1,
-      `expected exactly one self-heal announcement from the orphan, saw ${announcements} ` +
-      `in 3s — the self-heal interval is re-firing on every tick instead of stopping after ` +
-      `the first successor\nstderr:\n${stderr()}`);
+    await serving(port, holder);
+    const n = await countAfterKill(holder, stderr);
+    assert.equal(n, 1, `expected exactly one self-heal announcement from the orphan, saw ${n}: ` +
+      `the self-heal interval keeps firing after the first successor\nstderr:\n${stderr()}`);
   } finally {
-    // Reap the whole stamped lineage: the orphaned server (child of the killed
-    // holder, which can still be alive waiting out its own exit ceiling), and
-    // any successor or standby a tick managed to spawn. `stamped()` finds them
-    // by env marker regardless of which port they ended up on or whether they
-    // are still fighting over the original one.
-    try { holder.kill("SIGKILL"); } catch {}
-    if (kid > 1) { try { process.kill(kid, "SIGKILL"); } catch {} }
-    await reapStamped(lineage);
+    await sweep(holder);
   }
 });
 
@@ -126,17 +127,9 @@ it("announces a self-heal respawn at most once per orphan", async () => {
 // release line and never places a successor. Returns the respawns announced.
 async function holderDiesMidDeploy({ freeze }) {
   const { port, holder, stderr } = await startHolder();
-  const proxyKids = () => {
-    try {
-      return execFileSync("pgrep", ["-P", String(holder.pid)]).toString().trim().split("\n")
-        .map(Number).filter((p) => /server\.mjs/.test(cmdOf(p)));
-    } catch { return []; }
-  };
-  let kid = 0, held;
+  let held;
   try {
-    await serving(port);
-    [kid] = proxyKids();
-    assert.ok(kid > 1, "the holder never spawned a proxy, so this measures nothing");
+    const kid = await serving(port, holder);
 
     // An unfinished request body: accepted, never answered, so the drain stays open.
     held = net.connect({ host: "127.0.0.1", port });
@@ -156,17 +149,13 @@ async function holderDiesMidDeploy({ freeze }) {
       const draining = () => !listeners(port).includes(String(kid));
       assert.ok(await until(draining, 4_000), "the proxy never started its drain, so this measures nothing");
     } else {
-      const next = () => proxyKids().some((p) => p !== kid);
+      const next = () => proxyKids(holder).some((p) => p !== kid);
       assert.ok(await until(next, 15_000), "the holder never started a successor, so this measures nothing");
     }
-    holder.kill("SIGKILL");
-    await new Promise((r) => setTimeout(r, 3_000));
-    return { n: announced(stderr()), stderr: stderr() };
+    return { n: await countAfterKill(holder, stderr), stderr: stderr() };
   } finally {
     held?.destroy();
-    try { holder.kill("SIGKILL"); } catch {}
-    if (kid > 1) { try { process.kill(kid, "SIGKILL"); } catch {} }
-    await reapStamped(lineage);
+    await sweep(holder);
   }
 }
 
@@ -204,7 +193,7 @@ it("tries again when the respawn fails to spawn", async () => {
     h = await startHolder(node, {
       NODE_OPTIONS: `${process.env.NODE_OPTIONS || ""} --require ${JSON.stringify(mark)}`,
     });
-    assert.ok(await serving(h.port), "the holder never served, so this measures nothing");
+    await serving(h.port, h.holder);
     renameSync(node, `${node}.away`);
     h.holder.kill("SIGKILL");
     // The third attempt proves two more ticks ran after the first failure.
@@ -221,8 +210,7 @@ it("tries again when the respawn fails to spawn", async () => {
     assert.equal(announced(h.stderr()), 1, `no respawn once the spawn could succeed\nstderr:\n${h.stderr().slice(-2000)}`);
   } finally {
     try {
-      h?.holder.kill("SIGKILL");
-      await reapStamped(lineage);
+      if (h) await sweep(h.holder);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

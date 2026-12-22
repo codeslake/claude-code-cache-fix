@@ -87,6 +87,7 @@ function procListeners(port) {
     .sort((a, b) => a - b);
 }
 
+const LSOF_TIMEOUT_MS = 60_000;
 // lsof exits 1 on ANY error it hit (a process vanishing mid-scan under load is
 // one) and still prints the pids it found, so a throw keeps its stdout.
 //
@@ -99,8 +100,15 @@ export function lsofListeners(port) {
   let out;
   try {
     out = execFileSync("lsof", ["-nP", "-t", `-iTCP@127.0.0.1:${ports.join(",")}`, "-sTCP:LISTEN"],
-                       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-  } catch (e) { out = e.stdout ?? ""; }
+                       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+                         timeout: LSOF_TIMEOUT_MS, killSignal: "SIGKILL" });
+  } catch (e) {
+    // A stuck lsof answered nothing, and [] would read as "nothing is on the port".
+    if (e.code === "ETIMEDOUT") {
+      throw new Error(`lsof did not answer within ${LSOF_TIMEOUT_MS / 1000}s for port ${port}`);
+    }
+    out = e.stdout ?? "";
+  }
   return out.trim().split("\n").filter(Boolean).filter((p) => OURS.test(cmdOf(p)));
 }
 
@@ -210,12 +218,10 @@ export function killStamped(marker) {
   }
 }
 
-// ARM A FILE'S LINEAGE, ONE CALL. `=`, not `||=`: nothing calls this with
-// CACHE_FIX_TEST_LINEAGE already set in ITS OWN env (a harness passes a
-// marker back through LEAK_PROBE_FILE, never through env), so `||=` here
-// would only ever pick up an AMBIENT value the process inherited from
-// whatever started it — widening the sweep to a marker this file never
-// chose. Installs the synchronous exit-time SIGKILL backstop over it (see the
+// ARM A FILE'S LINEAGE, ONE CALL. `=`, not `||=`: this module has already set
+// CACHE_FIX_TEST_LINEAGE to the runner's `sweep-<pid>` tag when it loaded
+// (below), so `||=` would keep that and the file's own marker would never be
+// set. Installs the synchronous exit-time SIGKILL backstop over it (see the
 // note this replaces in proxy-held-port.test.mjs: `after()` is async and can
 // be skipped by a crash before teardown) and returns the marker so the
 // caller can also `await reapStamped(marker)` from its own async teardown.
@@ -223,9 +229,9 @@ export function armLineage(name) {
   const marker = process.env.CACHE_FIX_TEST_LINEAGE = `${name}-${process.pid}`;
   process.on("exit", () => killStamped(marker));
   // The backstops here run INSIDE this process, so a SIGKILL right behind a
-  // group SIGTERM cancels them (bound_wait does that; a standby relay and a
-  // successor holder outlived it). The watchdog is its own session, sees the
-  // pipe to this process close however it dies, and sweeps then.
+  // group SIGTERM cancels them (a runner that escalates that fast; a standby
+  // relay and a successor holder outlived it). The watchdog is its own session,
+  // sees the pipe to this process close however it dies, and sweeps then.
   const dog = spawn(process.execPath,
     [fileURLToPath(new URL("./fixtures/lineage-watchdog.mjs", import.meta.url)), marker],
     { detached: true, stdio: ["pipe", "ignore", "ignore"] });

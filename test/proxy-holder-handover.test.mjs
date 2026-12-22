@@ -52,8 +52,8 @@ import { DEAD_HOP, OURS, armLineage, cmdOf, freePort as takePort, listeners, pri
 process.env.CLAUDE_CONFIG_DIR = privateConfigDir();
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
-// EVENT #348. See proc-helpers.mjs's armLineage()/reapStamped() and
-// proxy-held-port.test.mjs's R3 fix, same shape.
+// A standby or successor is detached and can outlive a case's own cleanup, so
+// this file also reaps by lineage: proc-helpers.mjs's armLineage()/reapStamped().
 const lineage = armLineage("proxy-holder-handover");
 
 // successorServing() reads an lsof that timed out as "no", so at the 2s default
@@ -167,15 +167,18 @@ describe("holder handover (SIGUSR2)", () => {
   // by process name would reach into a neighbouring file's live fixture, since
   // node runs test files concurrently in their own processes.
   after(async () => {
-    for (let i = 0; i < 6; i++) {
-      let any = false;
-      for (const q of sweepTargets(usedPorts)) {
-        try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
+    try {
+      for (let i = 0; i < 6; i++) {
+        let any = false;
+        for (const q of sweepTargets(usedPorts)) {
+          try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
+        }
+        if (!any && i) break;
+        await new Promise((r) => setTimeout(r, 700));
       }
-      if (!any && i) break;
-      await new Promise((r) => setTimeout(r, 700));
+    } finally {
+      await reapStamped(lineage);
     }
-    await reapStamped(lineage);
   });
   it("hands the port to a successor without refusing a request", async () => {
     const port = await freePort();
@@ -686,10 +689,13 @@ describe("holder handover (SIGUSR2)", () => {
         JSON.stringify(err.slice(-300)));
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
-      for (const p of sweepTargets([port])) { try { process.kill(Number(p), "SIGHUP"); } catch { } }
-      await new Promise((r) => setTimeout(r, 300));
-      for (const p of sweepTargets([port])) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
-      await new Promise((r) => origin.close(r));
+      try {
+        for (const p of sweepTargets([port])) { try { process.kill(Number(p), "SIGHUP"); } catch { } }
+        await new Promise((r) => setTimeout(r, 300));
+        for (const p of sweepTargets([port])) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
+      } finally {
+        await new Promise((r) => origin.close(r));
+      }
     }
   });
   }
@@ -821,10 +827,13 @@ describe("holder handover (SIGUSR2)", () => {
       assert.match(reply, /^HTTP\/1\.1 200 /, `the hop's answer never came back: ${reply}`);
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
-      for (const q of sweepTargets([port])) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
-      await new Promise((r) => setTimeout(r, 300));
-      for (const q of sweepTargets([port])) { try { process.kill(Number(q), "SIGKILL"); } catch { } }
-      await new Promise((r) => hop.close(r));
+      try {
+        for (const q of sweepTargets([port])) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
+        await new Promise((r) => setTimeout(r, 300));
+        for (const q of sweepTargets([port])) { try { process.kill(Number(q), "SIGKILL"); } catch { } }
+      } finally {
+        await new Promise((r) => hop.close(r));
+      }
     }
   });
   // A stand-in's start has no deadline of its own on a busy host.
