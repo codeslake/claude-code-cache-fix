@@ -217,7 +217,8 @@ for (const [scheme, want, name] of [["https", 0x16, "TLS ClientHello"], ["http",
     const caDir = mkdtempSync(join(tmpdir(), "ccf-hop-scheme-"));
     const seen = [];
     const hop = net.createServer((sock) => {
-      sock.once("data", (d) => { seen.push(d[0]); sock.destroy(); });
+      // A `GET ` is a neighbouring file polling this ephemeral port, not the proxy.
+      sock.once("data", (d) => { if (!String(d).startsWith("GET ")) seen.push(d[0]); sock.destroy(); });
       sock.on("error", () => {});
     });
     const hopPort = await listen(hop);
@@ -268,9 +269,12 @@ test("CONNECT traverses the fallback chain when only a fallback is configured", 
   const caDir = mkdtempSync(join(tmpdir(), "ccf-connect-fallback-"));
   const seen = [];
   // The fallback hop. Speaks just enough CONNECT to be chosen and to record it.
+  // Only a CONNECT line is recorded: a neighbouring file polling this ephemeral
+  // port is not the proxy.
   const hop = net.createServer((sock) => {
     sock.once("data", (d) => {
-      seen.push(String(d).split("\r\n")[0]);
+      const line = String(d).split("\r\n")[0];
+      if (line.startsWith("CONNECT ")) seen.push(line);
       sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       sock.end();
     });
@@ -408,8 +412,9 @@ test("CONNECT falls open to a direct dial, unless CACHE_FIX_REQUIRE_HOP says oth
       "CACHE_FIX_REQUIRE_HOP=1 still handed the client a tunnel");
     await new Promise((r) => setTimeout(r, 100));
     assert.deepEqual(seen, [],
-      "CACHE_FIX_REQUIRE_HOP=1 dialled the target directly anyway — the bypass " +
-      `this variable exists to close; endpoints touched: ${JSON.stringify(trace)}`);
+      "CACHE_FIX_REQUIRE_HOP=1 wrote the tunnel's marked first bytes straight to the " +
+      "target: the bypass this variable exists to close (the fixture does not record a " +
+      `dial that sends no bytes); endpoints touched: ${JSON.stringify(trace)}`);
 
     // THE RELAYED PATH IS COVERED NOW, and this assertion is what changed when
     // it became so. It read 418 — the upstream fixture answering, i.e. the
@@ -472,8 +477,9 @@ test("CONNECT falls open to a direct dial, unless CACHE_FIX_REQUIRE_HOP says oth
     // into trace, which is the log that can actually witness this dial.
     assert.ok(!trace.some((t) => /UPSTREAM/i.test(String(t))),
       `the relayed path reached the upstream before answering: ${JSON.stringify(trace)}. ` +
-      `A 502 that dialled first and failed later is not a refusal — the request ` +
-      `left this process carrying the caller's credentials`);
+      `A 502 after the marked request already arrived is not a refusal: it left this ` +
+      `process carrying the caller's credentials (the fixture does not record a dial ` +
+      `that sends no bytes)`);
 
   } finally {
     restoreEnv(saved);
