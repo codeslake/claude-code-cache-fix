@@ -80,7 +80,7 @@ it("a direct-dial fixture records a connection that opens with its marker, not e
 });
 
 // The EPIPE case chose its proxy's port BEFORE the child started: freePort() binds
-// 0, reads the number and closes, so a neighbour can take it in between, and the
+// a number and closes it, so a neighbour can take it in between, and the
 // proxy's self-heal swallows the EADDRINUSE and exits 0 with nothing printed
 // ("child exited early, code=0"). The number a neighbour holds is handed to the
 // child here, and it must still come up, on a port it took at bind.
