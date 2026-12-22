@@ -226,7 +226,7 @@ setTimeout(() => {}, 60_000);
 // variable, a parent read with ps) and must not arrive at either call. Straight-line
 // only: a name re-bound on a branch is followed through its last binding alone.
 const fromPort = (src, expr, at) =>
-  /\b(?:listeners|onPort)\(/.test(expr) ||
+  /\b(?:listeners|onPorts?)\(/.test(expr) ||
   [...expr.matchAll(/(?<![.\w])[A-Za-z_]\w*/g)].some(([name]) => {
     const last = [...src.slice(0, at).matchAll(new RegExp(`\\b${name}(?: = | of )([^;{]*)`, "g"))].pop();
     return last !== undefined && fromPort(src, last[1], last.index);
