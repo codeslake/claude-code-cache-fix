@@ -82,9 +82,9 @@ test("a record whose port still has a listener is kept however old it is", async
     await new Promise((r) => srv.listen(0, "127.0.0.1", r));
     const port = srv.address().port;
     const live = join(dir, `cache-fix-proxy-${port}.sha256`);
-    // Derived, not fixed: a fixed port sits inside the ephemeral range, so a
-    // sibling file's launcher can hold it for a whole run and portFree() then
-    // answers false for a record this case expects reaped.
+    // Derived, not fixed: freePort() has just bound this number, while a fixed
+    // one may be held by anything on the host for a whole run, and portFree()
+    // then answers false for a record this case expects reaped.
     const deadPort = await freePort();
     const dead = join(dir, `cache-fix-proxy-${deadPort}.sha256`);
     for (const p of [live, dead]) writeFileSync(p, "x");

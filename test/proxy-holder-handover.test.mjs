@@ -10,8 +10,8 @@ import { execFileSync, spawn } from "node:child_process";
 // THE HOLDER DELIBERATELY LEAVES A STANDBY BEHIND, and killing the holder is
 // what ARMS it -- that is the standby's whole purpose (bin/gap-relay.mjs), so it
 // is not a leak in the relay. It is a leak here: production wants the armed
-// standby to keep a real port alive, and a test wants its ephemeral port
-// released. Nothing else ends one, so this file has to.
+// standby to keep a real port alive, and a test wants its port released.
+// Nothing else ends one, so this file has to.
 //
 // Selected by the standby's OWN declaration of its parent, never by name or age:
 // a relay whose ppid no longer matches CACHE_FIX_STANDBY_PARENT has been

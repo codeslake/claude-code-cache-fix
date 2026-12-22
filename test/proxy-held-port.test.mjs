@@ -75,9 +75,9 @@ const health = (port) => new Promise((res) => {
 });
 
 // THE ONE TEST FOR "the holder is up", because 200 alone does not say who
-// answered. takePort() releases the port before the launcher binds it and every
-// worker draws ephemeral ports from one pool, so anything a sibling stands up on
-// 127.0.0.1:0 can be handed the same number and answer this probe.
+// answered. takePort() releases the port before the launcher binds it and a
+// sibling's freePort() can draw the same number, so what it stands up there can
+// answer this probe.
 const readyBody = (b) => { try { return JSON.parse(b)?.status === "ok"; } catch { return false; } };
 
 const usedPorts = [];
@@ -311,12 +311,11 @@ describe("held port (CACHE_FIX_HOLD_PORT)", { concurrency: CONCURRENCY }, () => 
   });
 
   // 200 IS NOT READINESS, AND THE PORT IS NOT OURS UNTIL THE HOLDER HAS IT.
-  // freePort() releases the port before the launcher binds it, and a sibling
-  // worker binding 0 draws from the same pool. Two files stand up a stand-in
-  // release channel that answers ANY path with 200 and a bare version string,
-  // and a version string is a JSON number followed by a dot: readiness that
-  // accepts any 200 hands it to JSON.parse and the holder's case dies for a
-  // neighbour's fixture, at whichever case lost the race.
+  // freePort() releases the port before the launcher binds it, and a sibling's
+  // freePort() can draw the same number. A stand-in release channel answers ANY
+  // path with 200 and a bare version string, and a version string is a JSON
+  // number followed by a dot: readiness that accepts any 200 hands it to
+  // JSON.parse and the holder's case dies on it.
   it("a 200 that is not the proxy's health JSON is not readiness", () => {
     assert.equal(readyBody('{"status":"ok"}'), true);
     assert.equal(readyBody("2.1.222"), false, "a release channel's 200 read as readiness");
@@ -874,8 +873,8 @@ async function withFakeProxy(serverSrc, fn, { watchMs, selfHeal = "", pick = fre
   } finally {
     if (launcher) await stop(launcher);
     // AND THE STANDBY. It is detached and outlives a launcher that exited on
-    // its own, which is the point of it — but a case that leaks one leaves an
-    // ephemeral port held for the rest of the run. SIGHUP is the word it
+    // its own, which is the point of it, but a case that leaks one leaves its
+    // port held for the rest of the run. SIGHUP is the word it
     // answers; the fixture is the one place that knows every case is over.
     //
     // RETRIED, because a standby that has not armed yet holds a socket nobody
