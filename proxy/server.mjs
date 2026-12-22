@@ -1793,6 +1793,7 @@ function exitWithParent(getActive) {
   // it, and a KILLED holder produced a whole ladder of successors — measured,
   // 2 "holder died; started a new one" lines from ONE orphan in 20s, and
   // dozens more of the same orphan's children on a box left running for days.
+  let lastSpawnError;
   const healTick = setInterval(() => {
     // Two facts, both free, and no probe: the marker outlives the holder
     // because it is our own environment, while our ppid moves to 1 the instant
@@ -1829,7 +1830,7 @@ function exitWithParent(getActive) {
         // closed fd 3 (it may now be another descriptor altogether).
         const a = getActive();
         const adopt = a?.inheritedSocket && a.server.listening;
-        spawn(process.execPath, [join(__dirname, "..", "bin", "claude-via-proxy.mjs"), "run-service"], {
+        const next = spawn(process.execPath, [join(__dirname, "..", "bin", "claude-via-proxy.mjs"), "run-service"], {
           // fd2 INHERITED, NOT DISCARDED. `stdio: "ignore"` sent all three to
           // /dev/null, which silences the holder this becomes, every proxy it
           // supervises, and every handover successor below it — those inherit,
@@ -1866,7 +1867,18 @@ function exitWithParent(getActive) {
           env: { ...process.env, CACHE_FIX_PROXY_PORT: advertised,
                  CACHE_FIX_HELD_PORT: undefined, CACHE_FIX_HELD_BY: undefined,
                  ...(adopt && { CACHE_FIX_HOLDER_HANDOVER: "1", LISTEN_FDS: "1" }) },
-        }).unref();
+        });
+        // EACCES, EAGAIN, EMFILE, ENFILE and ENOENT do not throw: they leave a
+        // child with no pid and arrive as 'error'. Nothing started, so the tick
+        // stays armed and tries again. A failure that lasts is written once, not
+        // every tick: nothing caps this log until a proxy boots.
+        next.on("error", (e) => {
+          if (e.message === lastSpawnError) return;
+          lastSpawnError = e.message;
+          process.stderr.write(`[cache-fix] holder died and the respawn failed: ${e.message}\n`);
+        });
+        next.unref();
+        if (!next.pid) return;
         // ONE SUCCESSOR AT A TIME. Cleared here, not after the wait below: the
         // wait can run past the next 1s tick, and a tick that fires while we
         // are already waiting for THIS successor would spawn a second one
