@@ -163,8 +163,11 @@ export function byEnv(want, pids) {
   } catch { /* no /proc: ask ps below */ }
   try {
     // macOS: `ps -wwE` prints the environment after the command. Verified there.
-    const rows = execFileSync("ps", ["-wwEo", "pid=,command="],
-                              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    // `-x`: BSD ps otherwise leaves out every process with no terminal, the detached
+    // standby among them. No maxBuffer limit: the listing carries every environment,
+    // and overrunning the default would read as "nothing found".
+    const rows = execFileSync("ps", ["-wwxEo", "pid=,command="],
+                              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: Infinity });
     for (const line of rows.split("\n")) {
       const m = /^\s*(\d+)\s+(.*)$/.exec(line);
       if (m && (!pids || pids.includes(m[1])) && want.test(m[2]) && OURS.test(m[2])) out.push(m[1]);
@@ -182,9 +185,7 @@ export function ours(port) {
 // self-heal successor or a standby relay a case never asked freePort() for
 // (born on a kernel-picked port nobody recorded) is still ours to find here,
 // because every spawn in this tree forwards `{...process.env, ...}` and so
-// inherits whatever the top of the file stamped. Same two platforms as ours();
-// unverified on macOS (no live box to measure this leg on) — a case there
-// still has the port sweep above as its floor, so nothing regresses.
+// inherits whatever the top of the file stamped. Same two platforms as ours().
 export function stamped(marker) {
   // Escaped: a marker built from a pid and Date.now() has no regex metachars
   // today, but the marker is a caller-supplied string and `.` alone would
