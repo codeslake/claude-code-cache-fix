@@ -141,6 +141,18 @@ async function sseUpstream({ everyMs = 100, stallHeader = null } = {}) {
   return { port: srv.address().port, close: () => new Promise((r) => srv.close(r)) };
 }
 
+// "exit" can arrive before the child's stderr has been read to its end, so a
+// case that asserts on the last lines waits for the stream too. Bounded, and it
+// resolves either way: a surviving grandchild holds the pipe open, and the
+// assertion should then run on what did arrive.
+function stderrEnd(proc) {
+  return new Promise((resolve) => {
+    if (proc.stderr.readableEnded) return resolve();
+    const t = setTimeout(resolve, 5_000);
+    proc.stderr.once("end", () => { clearTimeout(t); resolve(); });
+  });
+}
+
 describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
   // A REQUEST THAT NEVER GOT HEADERS MUST NOT BE ANSWERED "200".
   //
@@ -225,6 +237,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       // destroy arm — headers never sent, because upstream never answered —
       // beside a request that had already sent bytes, so `destroyed++` and
       // `ended++` are both proven end to end in one line.
+      await stderrEnd(proc);
       const err = stderr();
       assert.match(err, /cut 2 in-flight request\(s\) after 5s \(1 mid-response, 1 before headers\)/,
         `the forced close miscounted the mix of a mid-response and a never-answered ` +
@@ -364,6 +377,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
     proc.kill("SIGTERM");
     const { code } = await exited;
     assert.equal(code, 0, "clean shutdown must exit 0");
+    await stderrEnd(proc);
 
     // MEASURE THE PATIENCE THAT WAS ENOUGH, not only the patience that ran out.
     // 6d6f01d set an 1800s handover budget and gave nobody a way to see how
@@ -534,6 +548,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       proc.kill("SIGTERM");
       const { code } = await exited;
       const elapsed = Date.now() - started;
+      await stderrEnd(proc);
 
       assert.ok(elapsed >= 4500, `expected the 5s watchdog path, exited after ${elapsed}ms`);
       assert.equal(code, 0, "the watchdog must still exit 0 on this path");
