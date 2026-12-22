@@ -13,6 +13,10 @@ import { fileURLToPath } from "node:url";
 
 const launcher = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs"), "utf8");
 const rule = /function otherHolderOn[\s\S]*?\n}/.exec(launcher)?.[0];
+// The command-line rule otherHolderOn applies, from the same source. It is
+// anchored at the command, so the mm:ss and dd-hh:mm:ss rows below also say
+// that the whole age field is removed before the command is judged.
+const oursFns = /const IN_PATH = [\s\S]*?const ourService = [^\n]*\n/.exec(launcher)?.[0];
 
 // What the rule answers for a `ps` that prints `age`, in a launcher that has
 // been up `uptime` seconds. Only the pid, the age and the ps arguments matter
@@ -25,12 +29,13 @@ function decide(age, uptime, psArgs = []) {
   };
   // eslint-disable-next-line no-new-func
   return Function("probe", "lsofAddr", "warn", "runningOurCode", "warnUncomparable", "process",
-    `${rule}\nreturn otherHolderOn(9901);`)(
+    `${oursFns}${rule}\nreturn otherHolderOn(9901);`)(
     probe, () => "127.0.0.1", () => {}, () => true, () => {}, { pid: process.pid, uptime: () => uptime });
 }
 
 test("otherHolderOn: reads BSD and GNU etime, so an older run-service is found on macOS too", () => {
   assert.ok(rule, "otherHolderOn is gone from the launcher");
+  assert.ok(oursFns, "the command-line rule is gone from the launcher");
   const args = [];
   assert.equal(decide("02:00", 100, args), 4242, "mm:ss, older than us");
   assert.ok(args.includes("etime=,command="), `ps was asked for ${args.join(" ")}, not etime`);

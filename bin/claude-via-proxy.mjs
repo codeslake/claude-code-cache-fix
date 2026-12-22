@@ -553,10 +553,25 @@ function holderVerdict(port, pid) {
   return same !== false ? "holder" : pid;
 }
 
-// One of our listeners in `ps`, by the NAME of an entry point we launch or the npm
-// shim; not any .mjs under a bin/ or proxy/, which signals another package's script.
+// OURS IS THE SCRIPT NODE RUNS: `node`, its options, then a path ending in an entry point
+// we launch or the npm shim. Our name as a plain argument is somebody else's process.
+// `ps` quotes nothing, so a blank is inside a path (`Application Support`) only when no
+// `/` or `-` follows it and no `.js`, `.mjs` or `.cjs` precedes it. Where that cannot
+// tell, "not ours". Another project's own `node proxy/server.mjs` cannot be told from
+// ours by its command line.
+// `node` may carry a version (`node22`, `node-22.3`): some distributions install it so, and
+// we start our children with `process.execPath`, which is that name.
 // test/proc-helpers.mjs OURS is a different rule for a different job (a test's sweep).
-const OUR_CMD = /(?:^|[\s/])(?:proxy\/server\.mjs|bin\/(?:claude-via-proxy|gap-relay)\.mjs|cache-fix-proxy)(?:\s|$)/;
+const IN_PATH = String.raw`(?:[^ ]|(?<!\.[cm]?js) (?![/-]))`;
+const OUR_CMD = new RegExp(
+  String.raw`^(?:/${IN_PATH}*/|[^ ]*/)?node(?:js)?(?:-?\d+(?:\.\d+)*)?` +
+  // Options: these three take the next word, with blanks in it only when it is an absolute
+  // path; with `-e` or `-p` there is no script.
+  String.raw`(?: (?:-r|--require|--import) (?:/${IN_PATH}+?|[^ /][^ ]*)| (?!-(?:r|e|p|pe|-require|-import|-eval|-print)(?: |$))-[^ ]*)*` +
+  // The script: a path with blanks in it is absolute.
+  String.raw` (?:/${IN_PATH}*/|(?!-)[^ ]*/)?` +
+  String.raw`(?:proxy/server\.mjs|bin/(?:claude-via-proxy|gap-relay)\.mjs|cache-fix-proxy)(?=\s|$)`);
+const ourService = (cmd) => OUR_CMD.test(cmd) && /\brun-service\b/.test(cmd);
 // `ps` exiting 1 is its answer (no such pid); any other failure is a look that never happened.
 const couldNotLook = (e) => e.status !== 1;
 
@@ -570,7 +585,19 @@ function holderPidOn(port) {
   let out = "";
   try {
     out = probe("lsof", ["-nP", "-t", `-iTCP@${lsofAddr()}:${port}`, "-sTCP:LISTEN"]);
-  } catch { return null; }
+  } catch (e) { if (couldNotLook(e)) return null; }
+  // A LISTENER ON `*` TAKES OUR BIND TOO, and the address query does not match it. Asked
+  // by port, only `*` is kept: a listener on another address does not block us. When we
+  // bind `::` every address does, and lsof takes no `[::]` to ask about, so all are kept.
+  if (!out) {
+    try {
+      let pid;
+      for (const line of probe("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpn"]).split("\n")) {
+        if (line[0] === "p") pid = line.slice(1);
+        else if (line[0] === "n" && (line === `n*:${port}` || bindAddr() === "::")) out += `${pid}\n`;
+      }
+    } catch { return null; }
+  }
   // EVERY owner, not the first line. The holder keeps a bound descriptor AND a
   // gap listener on the same port while its child serves, so lsof returns more
   // than one pid and their order is not ours to rely on — measured, a second
@@ -612,7 +639,7 @@ function holderPidOn(port) {
   // unreadable one (`ps` timed out, the pid went away) is "cannot tell".
   const mine = pids.filter((p) => OUR_CMD.test(psOf(p)));
   for (const p of mine) {
-    if (/\brun-service\b/.test(psOf(p))) return holderVerdict(port, p);
+    if (ourService(psOf(p))) return holderVerdict(port, p);
   }
   // The unread pid may be the holder: naming the listener behind it would send
   // the deploy to SIGHUP a holder that could have handed the port on.
@@ -664,12 +691,12 @@ function holderPidOn(port) {
   // NEARLY UNREACHABLE: the loop above tests every pid and `pid` comes from that
   // same array, so this needs `ps` to answer differently here. No test drives
   // it; gating it costs one comparison.
-  if (/\brun-service\b/.test(cmd)) return holderVerdict(port, pid);
+  if (ourService(cmd.replace(/^\s*\d+\s+/, ""))) return holderVerdict(port, pid);
   const ppid = Number(cmd.trim().split(/\s+/)[0]);
   if (Number.isInteger(ppid) && ppid > 1) {
     // Through the same cache: an empty answer for a gone parent falls through.
     // A parent `ps` could not look at may be the holder, so nobody is named.
-    if (/\brun-service\b/.test(psOf(ppid))) return holderVerdict(port, ppid);
+    if (ourService(psOf(ppid))) return holderVerdict(port, ppid);
     if (unread) return null;
   }
   return pid;
@@ -745,7 +772,8 @@ function otherHolderOn(port) {
       // there and every candidate was skipped. etime is on both.
       line = probe("ps", ["-p", String(p), "-o", "etime=,command="]).trim();
     } catch { continue; }
-    if (!/\brun-service\b/.test(line)) continue;
+    // The age goes first, whatever its form: OUR_CMD is anchored at the command.
+    if (!ourService(line.replace(/^\s*\S+\s+/, ""))) continue;
     // SECONDS ALIVE, so larger means older. Ours is whatever this process has
     // been up; a tie goes to the incumbent, which is the safe way round — the
     // surplus one leaving is free, two holders is not. The field is
