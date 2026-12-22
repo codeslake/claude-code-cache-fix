@@ -14,13 +14,13 @@ import { byEnv, onPort, orphanTargets, ours, sweepTargets } from "./proc-helpers
 
 // byEnv() as it runs where there is no /proc, on any host: /proc reads as absent and
 // `ps` is a stub that, like BSD ps, lists a process with no terminal only under `x`.
-// Its one row is a detached proxy of this runner. Nothing is spawned or signalled.
+// Its one row is a detached process of this runner. Nothing is spawned or signalled.
 const withoutProc = (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ccf-ps-"));
   // The filler takes the listing past execFileSync's 1 MiB default, as a real `x`
   // listing with every environment in it can.
   writeFileSync(join(dir, "rows"), `1 ${"-".repeat(2 ** 21)}\n` +
-    `4242 node proxy/server.mjs CACHE_FIX_PROXY_PORT=0 CACHE_FIX_HELD_PORT=5555 CACHE_FIX_TEST_LINEAGE=sweep-${process.pid}\n`);
+    `4242 node proxy/stand-in.mjs CACHE_FIX_PROXY_PORT=0 CACHE_FIX_HELD_PORT=5555 CACHE_FIX_TEST_LINEAGE=sweep-${process.pid}\n`);
   writeFileSync(join(dir, "ps"), `#!/bin/sh\ncase "$1" in *x*) cat '${join(dir, "rows")}';; esac\n`, { mode: 0o755 });
   const path = process.env.PATH;
   process.env.PATH = `${dir}:${path}`;
