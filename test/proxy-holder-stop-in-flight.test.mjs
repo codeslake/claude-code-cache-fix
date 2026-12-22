@@ -8,7 +8,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { armLineage, cmdOf, freePort as takePort, listeners, privateConfigDir, probeHealth as probe, reapStamped, sweepTargets } from "./proc-helpers.mjs";
 import { exitWithin, withDeadline } from "./child-deadline.mjs";
 
@@ -422,7 +422,9 @@ describe("a proxy the holder spawns itself", () => {
     let pkg, holder;
     try {
       pkg = mkdtempSync(join(tmpdir(), "ccf-handover-env-"));
-      for (const d of ["bin", "proxy"]) cpSync(join(root, d), join(pkg, d), { recursive: true });
+      // Not the scratch-*.mjs another test file creates and deletes in bin/ meanwhile.
+      const filter = (src) => !basename(src).startsWith("scratch-");
+      for (const d of ["bin", "proxy"]) cpSync(join(root, d), join(pkg, d), { recursive: true, filter });
       symlinkSync(createRequire(import.meta.url).resolve.paths("hpagent").find((d) => existsSync(join(d, "hpagent"))),
                   join(pkg, "node_modules"));
       const file = join(pkg, "handover.env");
