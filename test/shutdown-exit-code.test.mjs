@@ -318,7 +318,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
   // against a proxy that never sent the header.
   //
   // AND THE CONNECTION MUST BE BUSY WHEN THE DRAIN STARTS. An IDLE keep-alive is
-  // closed by node itself at server.close(), so a fixture that signals between
+  // closed at server.close(), so a fixture that signals between
   // requests measures nothing — its socket is simply gone and the second request
   // gets no answer at all. Measured on 18.20.8 / 20.20.2 / 24.11.1 with a
   // request in flight across close():
@@ -365,8 +365,9 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
 
       // A RELAYED POST, not a GET on a made-up path: /v1/slow is a 404 the proxy
       // answers instantly, so the connection would be idle again when the signal
-      // lands and node would close it for us — the fixture would then measure
-      // node, not us. Measured that way first, and it is why this is a POST.
+      // lands and close() would close it for us: the fixture would then measure
+      // the idle sweep, not the header. Measured that way first, and it is why
+      // this is a POST.
       const body = JSON.stringify({ model: "claude-3", messages: [{ role: "user", content: "x" }] });
       const inflight = new Promise((resolve) => {
         let buf = "";
@@ -1135,10 +1136,8 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
     // no-op: the drain ends nothing, and saying it did both invents a cut and
     // suppresses "drained clean" for a drain that lost nothing.
     //
-    // AFTER THE HANDOVER, or there is nothing to test: `closeIdleConnections()`
-    // runs once at drain start and Node counts a finished-but-unflushed
-    // response as idle, so a reply that completed BEFORE the signal is severed
-    // there and never reaches the stall loop at all.
+    // The sweep at drain start leaves this connection: its response is in
+    // `_live` until it has flushed, so it reaches the stall loop.
     const BODY = Buffer.alloc(16 * 1024 * 1024, 0x61);
     const upstream = http.createServer((q, r) => {
       q.resume();
@@ -1457,83 +1456,12 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       "both halves of the split must appear, and anchored");
   });
 
-  // THE OTHER HALF OF ba2375b, AND IT IS NOT COVERED BY THE HEADER.
-  //
-  // `Connection: close` rides a request. A client that goes QUIET at the drain
-  // and never sends another one never gets it, so something else has to close
-  // that socket or it stays pinned to a departing proxy.
-  //
-  // ba2375b assumed node did that for us. It does from 19 on; 18.20.8 does NOT
-  // — measured directly, a bare http server's idle keep-alive never closes on
-  // 18 where 20.20.2 and 24.11.1 close it in 1-2 ms. Worse on the same major:
-  // that socket also keeps close() unresolved (see forcedCloseLine's note), so
-  // the handover spends its ENTIRE budget, which 6d6f01d just raised to 30
-  // minutes. A quiet client on Node 18 was pinned for all of it.
-  //
-  // So this asserts OUR contract, not node's: a draining proxy leaves no idle
-  // keep-alive open, on every major engines admits. The busy half is already
-  // covered above ("tells a keep-alive client to close once it is draining"),
-  // which requires the in-flight reply to FINISH — so a fix that simply closed
-  // everything would fail there, and that is this test's control.
-  it("closes a keep-alive the client left idle, on every supported major", async () => {
-    const { proc, port } = startProxy();
-    const p = await port;
-    const sock = net.connect(p, "127.0.0.1");
-    sock.on("error", () => {});
-    let closed = false;
-    sock.on("close", () => { closed = true; });
-    await new Promise((r) => sock.once("connect", r));
-    try {
-      // One instant request, fully read, so the connection is genuinely IDLE
-      // when the signal lands -- not mid-request, which is the other case.
-      const reply = await new Promise((resolve) => {
-        let buf = "";
-        const onData = (d) => {
-          buf += d.toString();
-          if (/\r\n\r\n/.test(buf)) { sock.off("data", onData); resolve(buf); }
-        };
-        sock.on("data", onData);
-        sock.write("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
-        setTimeout(() => { sock.off("data", onData); resolve(buf); }, 4000);
-      });
-      // PREMISE: it answered and it kept the socket. Without this the assertion
-      // below passes against a proxy that was already dead or already closing.
-      assert.match(reply, /^HTTP\/1\.1 200/, `healthy /health did not answer: ${reply.slice(0, 80)}`);
-      assert.equal(closed, false, "the socket closed before we even signalled");
-
-      proc.kill("SIGTERM");
-      // WAIT ON THE EVENT, not on a fixed 2s. A flat sleep held a spawned proxy
-      // alive for two seconds doing nothing, and node:test runs FILES
-      // concurrently — that load reddened a readiness assertion in
-      // proxy-held-port.test.mjs ("no proxy child to kill"), which is green at
-      // HEAD and green with this file's production change alone. Bisected.
-      // Cut the load rather than widen the victim's window: this now returns in
-      // milliseconds when the socket closes, and only spends the budget when it
-      // does not.
-      closed = closed || await new Promise((r) => {
-        const t = setTimeout(() => r(false), 2_000);
-        sock.once("close", () => { clearTimeout(t); r(true); });
-      });
-      assert.equal(closed, true,
-        "a draining proxy left an IDLE keep-alive open. That client never sends " +
-        "another request, so it never gets Connection: close and never reaches " +
-        "the successor -- and on Node 18 it also holds close() unresolved, so " +
-        "the handover burns its whole 30-minute budget with the client pinned.");
-    } finally {
-      sock.destroy();
-      try { proc.kill("SIGKILL"); } catch {}
-    }
-  });
-
   it("sweeps an idle keep-alive but spares a connection that has not sent a request yet, and serves it", async () => {
-    // Node 26's closeIdleConnections() counts a connection that has NOT YET SENT
-    // A REQUEST as idle; 24 and 25 do not. The old child had accepted those
-    // before the handover, and their client was about to speak: it saw a reset
-    // at TLS or at the CONNECT answer. So the first red shows on 26 only. The
-    // half-sent next request is the other direction: node spares it on every
-    // version, so a sweep of our own must too.
+    // Node 26's own sweep takes a connection that has not sent its first request. A
+    // keep-alive midway through its next one is the other side, which no sweep may take.
     const { proc, port } = startProxy();
     const p = await port;
+    const GET = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
     const open = async () => {
       const s = net.connect(p, "127.0.0.1");
       s.on("error", () => {});
@@ -1541,107 +1469,105 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       await new Promise((r) => s.once("connect", r));
       return { s, closed };
     };
-    const health = (s, wire = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n") => new Promise((resolve) => {
-      let buf = "";
-      s.on("data", (d) => {
-        buf += d.toString();
-        if (/\r\n\r\n/.test(buf)) resolve(buf);
-      });
-      s.once("close", () => resolve(buf));
+    const ask = ({ s, closed }, wire = GET) => {
+      const reply = new Promise((r) => s.once("data", (d) => r(String(d))));
       s.write(wire);
-      setTimeout(() => resolve(buf), 4_000).unref();
-    });
+      return withDeadline(Promise.race([reply, closed.then(() => "")]), 4_000, proc, "no reply");
+    };
     const fresh = await open();
     const kept = await open();
     const half = await open();
+    const late = await open();
+    const owing = await open();
+    // Answered at its headers: reverse mode has no such path.
+    const POST = "POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n";
     try {
       // Opened after `fresh`, so its reply means `fresh` was accepted too.
-      assert.match(await health(kept.s), /^HTTP\/1\.1 200/, "premise: the keep-alive never got its first reply");
-      // Node's own sweep spares a keep-alive that has begun its next request.
-      assert.match(await health(half.s), /^HTTP\/1\.1 200/, "premise: the second keep-alive never got its first reply");
-      half.s.write("GET /health HTTP/1.1\r\nHost: x\r\n");
-      await new Promise((r) => setTimeout(r, 100));
-      const exited = exitOf(proc);
-      const signalled = Date.now();
+      assert.match(await ask(kept), /^HTTP\/1\.1 200/);
+      assert.match(await ask(half), /^HTTP\/1\.1 200/);
+      assert.match(await ask(late, POST), /^HTTP\/1\.1 404/);
+      late.s.write("{}");
+      // `owing` has its reply and still owes the body.
+      assert.match(await ask(owing, POST), /^HTTP\/1\.1 404/);
+      half.s.write(GET.slice(0, -2));
+      // A round trip after that write: the proxy has read the half request.
+      assert.match(await ask(kept), /^HTTP\/1\.1 200/);
+      const exited = new Promise((r) => proc.once("close", r));
       proc.kill("SIGUSR2");
-      // The keep-alive closing is the sweep having run, so it is waited on as the event.
-      await withDeadline(kept.closed, 5_000, proc, "a drain left a keep-alive that had its reply and went idle open");
-      const reply = await health(fresh.s);
-      assert.match(reply, /^HTTP\/1\.1 200/,
-        "the drain closed a connection that had not sent a request yet; its request got " +
-        `no answer: ${JSON.stringify(reply.slice(0, 80))}`);
-      assert.match(await health(half.s, "\r\n"), /^HTTP\/1\.1 200/,
-        "the drain closed a keep-alive that was midway through its next request");
-      await exited;
-      assert.ok(Date.now() - signalled < 10_000,
-        "the old child outlived its last connection instead of exiting");
+      await withDeadline(kept.closed, 2_000, proc, "a stop left an idle keep-alive open");
+      await withDeadline(late.closed, 2_000, proc,
+        "a stop left open a keep-alive whose body arrived after its reply");
+      assert.match(await ask(owing, "{}" + GET), /^HTTP\/1\.1 200/,
+        "the stop closed a connection whose request body was still on its way");
+      assert.match(await ask(fresh), /^HTTP\/1\.1 200/,
+        "the stop closed a connection that had not sent a request yet");
+      assert.match(await ask(half, "\r\n"), /^HTTP\/1\.1 200/,
+        "the stop closed a keep-alive that was midway through its next request");
+      assert.equal(await withDeadline(exited, 10_000, proc,
+        "the old child outlived its last connection instead of exiting"), 0);
     } finally {
-      for (const c of [fresh, kept, half]) c.s.destroy();
+      for (const c of [fresh, kept, half, late, owing]) c.s.destroy();
       try { proc.kill("SIGKILL"); } catch {}
     }
   });
 
-
   it("delivers a finished-but-unflushed reply instead of severing it and calling it clean", async () => {
-    // MEASURED, on this proxy: a client received 4,217,792 bytes of a declared
-    // 67,108,872 while stderr said `drained clean in 0.0s of 9s budget`.
-    //
-    // The mechanism is not the stall predicate and not closeIdleConnections().
-    // Discriminated on plain Node with three arms, no proxy involved:
-    //     no close()                    100.0% delivered
-    //     server.close() alone            6.2%
-    //     server.close() + closeIdle      6.2%
-    // `server.close()` is the agent. Node treats a response whose end() has been
-    // CALLED as idle, so a reply that is complete but still flushing is severed
-    // at drain start -- before any predicate can judge it, which is also why the
-    // branch that would decline to claim a cut for it is unreachable today.
+    // Node's close() counts a reply as idle once end() is called, even with its bytes still queued.
     const SIZE = 16 * 1024 * 1024;
     const upstream = http.createServer((q, r) => {
       q.resume();
-      r.writeHead(200, { "content-type": "application/octet-stream",
-                         "content-length": String(SIZE) });
+      r.writeHead(200, { "content-length": String(SIZE) });
       r.end(Buffer.alloc(SIZE, 0x61));
     });
     await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
     const { proc, port, stderr } = startProxy({
       CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
-      CACHE_FIX_DRAIN_MS: "60000",
     });
+    const GET = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+    const body = JSON.stringify({ model: "x", messages: [] });
+    const slow = new net.Socket();
+    const idle = new net.Socket();
+    for (const s of [slow, idle]) s.on("error", () => {});
     try {
       const p = await port;
-      let got = 0, declared = -1, ended = false;
-      const req = http.request(
-        { host: "127.0.0.1", port: p, path: "/v1/messages", method: "POST",
-          headers: { "content-type": "application/json" } },
-        (res) => {
-          declared = parseInt(res.headers["content-length"] ?? "-1", 10);
-          res.pause();                       // let the bytes queue on the proxy
-          res.on("data", (b) => { got += b.length; });
-          res.on("end", () => { ended = true; });
-          res.on("error", () => {});
-          setTimeout(() => res.resume(), 2_500);
-        });
-      req.on("error", () => {});
-      req.end(JSON.stringify({ model: "x", messages: [] }));
+      let head = "", got = -1;
+      const slowClosed = new Promise((r) => slow.once("close", r));
+      // The reply is not streamed, so its headers arriving means end() has been called.
+      const ended = new Promise((resolve) => slow.on("data", (d) => {
+        if (got >= 0) got += d.length;
+        else {
+          head += d.toString("latin1");
+          const m = head.match(/content-length: 16777216[\s\S]*?\r\n\r\n/i);
+          if (!m) return;
+          got = head.length - m.index - m[0].length;
+          slow.pause();
+          resolve();
+        }
+        if (got >= SIZE) slow.destroy();
+      }));
+      // Pipelined behind /health: the slow reply is the second on a kept connection.
+      slow.connect(p, "127.0.0.1", () => slow.write(
+        `${GET}POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n${body}`));
+      await withDeadline(ended, 5_000, proc, "the slow reply never started");
 
-      // Long enough for the whole body to reach the proxy and for it to call
-      // end() with the client still not reading.
-      await new Promise((r) => setTimeout(r, 1_500));
+      const idleClosed = new Promise((r) => idle.once("close", r));
+      await new Promise((r) => {
+        idle.once("data", r);
+        idle.connect(p, "127.0.0.1", () => idle.write(GET));
+      });
+      const exited = new Promise((r) => proc.once("close", r));
       proc.kill("SIGTERM");
+      await withDeadline(idleClosed, 2_000, proc, "the stop left an idle keep-alive open beside a slow reply");
+      slow.resume();
+      await withDeadline(slowClosed, 5_000, proc, "the slow reply never ended");
 
-      const t0 = Date.now();
-      while (!ended && Date.now() - t0 < 20_000) await new Promise((r) => setTimeout(r, 100));
-
-      // PRECONDITION, not the assertion. A fixture that never got headers is
-      // measuring nothing, and would otherwise read as the defect.
-      assert.ok(declared > 0 && got > 0,
-        `fixture never reached the arm: declared=${declared} got=${got}`);
-
-      assert.equal(got, declared,
-        `the drain severed a finished-but-unflushed reply: the client received ` +
-        `${got} of a declared ${declared} bytes (${(100 * got / declared).toFixed(1)}%). ` +
-        `FULL STDERR:\n${stderr()}`);
+      assert.equal(got, SIZE,
+        `the stop severed a finished-but-unflushed reply: ${got} of ${SIZE} bytes. STDERR:\n${stderr()}`);
+      assert.equal(await withDeadline(exited, 30_000, proc, "the proxy never exited"), 0);
+      assert.match(stderr(), /drained clean/);
     } finally {
+      slow.destroy();
+      idle.destroy();
       try { proc.kill("SIGKILL"); } catch {}
       upstream.close();
     }
@@ -1661,8 +1587,8 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
     // carries no per-connection byte timing, so the next backstop needs the
     // same reasoning instead of being read.
     //
-    // The data already exists: the predicate's own record dates each connection
-    // from its last byte. This asserts the line reports it.
+    // The data already exists: each response is stamped at its last write. This
+    // runs on the standalone arm and asserts the line reports it.
     //
     // Both requests here are never answered, so their silence dates from
     // arrival. A reply that sent and then stalled is in "does not fabricate a
@@ -1670,8 +1596,6 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
     const upstream = await hungUpstream();
     const { proc, port, stderr } = startProxy({
       CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
-      CACHE_FIX_DRAIN_STALL_MS: "600000",   // predicate must NOT fire; the backstop must
-      CACHE_FIX_DRAIN_MS: "3000",
     });
     try {
       const p = await port;
@@ -1694,7 +1618,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       await stderrEnd(proc);
 
       const line = stderr().match(/shutdown: forcing close.*/)?.[0] ?? "";
-      // PRECONDITION: the fixture must actually reach a backstop, not a stall end.
+      // PRECONDITION: the fixture must actually reach a forced close.
       assert.ok(line, `no forced-close line at all. stderr:\n${stderr()}`);
       // The blindness is on BOTH arms, so this does not require the backstop
       // wording: a supervised stop cuts at a hard 5s with no predicate at all,
@@ -1984,9 +1908,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
 
   // A DRAIN MUST NOT KEEP THE ADDRESS. The release announcement goes out before
   // the drain, and a holder settles on it, so from that line the port has to be
-  // free for whoever takes it next. `http.Server.close()` runs the idle sweep
-  // that severs a finished-but-unflushed reply, so the unbind was deferred
-  // behind that reply -- and the deferral takes the LISTENING socket with it.
+  // free for whoever takes it next, and a reply still flushing is not cut for it.
   it("unbinds the port on a stop even while a reply is still flushing", async () => {
     const SIZE = 16 * 1024 * 1024;
     const upstream = http.createServer((q, r) => {
@@ -2048,13 +1970,13 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       });
       assert.equal(state, "ECONNREFUSED",
         `the port was ${state} ${UNBIND_PROBE_WAIT_MS}ms after the stop announced it had released the ` +
-        `listening socket. The unbind is deferred behind a reply that cannot flush, ` +
-        `so the address stays held for the whole drain budget -- 30 minutes by ` +
+        `listening socket. An unbind that waits for a reply that cannot flush ` +
+        `holds the address for the whole drain budget -- 30 minutes by ` +
         `default -- and the dying proxy goes on ACCEPTING requests it will cut. ` +
         `stderr:\n${stderr()}`);
 
       // AND THE REPLY SURVIVED IT. Unbinding by severing passes the assertion
-      // above and is the defect the deferral was introduced to fix.
+      // above.
       resObj?.resume();
       const t0 = Date.now();
       while (!ended && Date.now() - t0 < 25_000) await new Promise((r) => setTimeout(r, 100));
