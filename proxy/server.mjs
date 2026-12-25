@@ -833,21 +833,14 @@ export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000, why = 
 // corroboration was withdrawn as unverifiable, so nothing here rests on it —
 // the reproduction above is this proxy's own.
 //
-// An IDLE keep-alive is not affected — `srv._sweepIdle()` closes those at the
-// drain (node's own close() does not on 18.20.8). The exposure is exactly the
-// connection that was BUSY when the drain began, which, measured on 18.20.8 /
-// 20.20.2 / 24.11.1 / 25.8.0 / 26.5.1, goes on to serve another request on
-// every one of them. That is node's behaviour, not ours, so a test asserts it
-// rather than a comment claiming it — see "tells a keep-alive client to close
-// once it is draining"; the sweep is "closes a keep-alive the client left idle,
-// on every supported major".
+// An IDLE keep-alive is not affected: closeIdleConnections(), replaced below,
+// closes those at the drain. The exposure is exactly the connection that was
+// BUSY when the drain began, which, measured on 18.20.8 / 20.20.2 / 24.11.1 /
+// 25.8.0 / 26.5.1, goes on to serve another request on every one of them. That
+// is node's behaviour, not ours, so a test asserts it rather than a comment
+// claiming it (see "tells a keep-alive client to close once it is draining").
 export function createProxyServer() {
   const live = new Set();
-  // Connections that have finished a reply, and the drain sweeps THESE, not
-  // node's closeIdleConnections(): on node 26 that also takes a connection that
-  // has not sent its first request yet (24 and 25 do not), and the old child
-  // accepted such connections just before the handover.
-  const parked = new Map(); // socket -> bytesRead when its last reply finished
   const srv = http.createServer((req, res) => {
     live.add(res);
     // The drain's stall test dates a connection from here ONLY while nothing
@@ -858,11 +851,6 @@ export function createProxyServer() {
     res._bornAt = Date.now();
     res._bornBytes = res.socket?.bytesWritten ?? 0;
     res.on("close", () => live.delete(res));
-    res.on("finish", () => {
-      const s = req.socket;
-      if (!parked.has(s)) s.once("close", () => parked.delete(s));
-      parked.set(s, s.bytesRead);
-    });
     // BEFORE the handler, so a writeHead() that names its own headers keeps this
     // one — setHeader values survive writeHead unless writeHead repeats the name.
     // The in-flight reply still finishes normally; this only stops the NEXT
@@ -942,21 +930,21 @@ export function createProxyServer() {
   // off a SNAPSHOT at force-close time (see there), `_draining` is set by
   // shutdown() the moment it begins.
   srv._live = live;
-  // A reply whose end() has been CALLED is IDLE to Node, so server.close()
-  // severs one that is complete but still flushing. Both close paths ask this
-  // before unbinding; it lives here so there is one spelling of the question.
-  srv._unflushed = () =>
-    [...live].filter((r) => r.writableEnded && !r.writableFinished).length;
-  // UNBIND WITHOUT THE IDLE SWEEP. `http.Server.close()` runs the sweep first and
-  // the sweep is what severs an unflushed reply; net's close only stops
-  // accepting. Both close paths go through here, so the unbind never waits.
-  srv._unbind = (cb) => net.Server.prototype.close.call(srv, cb);
-  srv._sweepIdle = () => {
-    const busy = new Set([...live].map((r) => r.req.socket));
-    // Not one that has read bytes since its last reply: its next request has begun.
-    for (const [s, read] of parked) if (!busy.has(s) && s.bytesRead === read) s.destroy();
-  };
   srv._draining = false;
+  // From Node 19 close() runs this sweep, and node's own takes a reply still
+  // flushing and, on 26, a connection yet to send its first request. Bun keeps
+  // its own: its sockets never emit 'close', so nothing would leave `parked`.
+  if (srv instanceof net.Server) {
+    const parked = new Map(); // socket -> bytesRead when its last request ended
+    srv.on("connection", (s) => s.once("close", () => parked.delete(s)));
+    // Not at the reply's finish: that can come with the request body still on its way.
+    srv.on("request", (req) => req.on("end", () => parked.set(req.socket, req.socket.bytesRead)));
+    srv.closeIdleConnections = () => {
+      const busy = new Set([...live].map((res) => res.req.socket));
+      // A socket that has read since its last request ended has begun its next one.
+      for (const [s, read] of parked) if (!busy.has(s) && s.bytesRead === read) s.destroy();
+    };
+  }
   return srv;
 }
 
@@ -1368,19 +1356,7 @@ export async function startProxy(options = {}) {
         // rejection; only the process.exit() inside .finally() beat the
         // unhandled-rejection report to it. Both callbacks fire on the same
         // 'close' event, after the drain, so resolving is the true answer.
-        // Measured through this proxy: 4,217,623 bytes delivered of a declared
-        // 16,777,216, with `drained clean` printed for it. The agent is the IDLE
-        // SWEEP, which `http.Server.close()` runs BEFORE it unbinds: Node counts a
-        // reply whose end() has been CALLED as idle. Discriminated on plain Node,
-        // four arms -- no close 100%, http close() 24.9%, http close() plus an
-        // explicit sweep 24.9%, net close() 100%, all four refusing new
-        // connections after. The three-arm version of this could not separate the
-        // two because every arm that closed also swept.
-        //
-        // So the unbind is free and only the sweep waits. Deferring the unbind
-        // instead holds the LISTENING socket for the whole drain -- and the
-        // release is announced before the drain, with a holder settling on it.
-        server._unbind((err) => {
+        server.close((err) => {
           // WHEN THE DRAIN HAS ENDED, NOT WHEN IT STARTED. This used to run
           // synchronously in the executor above, so the moment a stop was
           // signalled `_forwardActive` fell to zero and the two readers of it —
@@ -1404,22 +1380,10 @@ export async function startProxy(options = {}) {
           }
           return err && err.code !== "ERR_SERVER_NOT_RUNNING" ? reject(err) : resolve();
         });
-        // NODE 18 DOES NOT DO THIS FOR US, and ba2375b silently assumed it did.
-        // From 19 on, close() closes idle keep-alives itself; 18.20.8 does not --
-        // measured, close never fires where 20.20.2 and 24.11.1 report 1-2 ms.
-        //
-        // THE SWEEP IS THE ONLY HALF THAT WAITS, because it is the only half that
-        // severs. `_sweepIdle` spares a connection that has not sent a request
-        // yet: node's headers timeout retires one that never does, and one that
-        // does is answered with `Connection: close` (`_draining`), so it never
-        // becomes an idle keep-alive that needs a second sweep.
-        if (server._unflushed() === 0) return server._sweepIdle();
-        const flushTick = setInterval(() => {
-          if (server._unflushed() > 0) return;
-          clearInterval(flushTick);
-          server._sweepIdle();
-        }, 50);
-        flushTick.unref?.();
+        // NODE 18 DOES NOT DO THIS FOR US. From 19 on, close() runs the sweep
+        // itself; 18.20.8 does not -- measured, close never fires where 20.20.2
+        // and 24.11.1 report 1-2 ms. Optional-call: the method landed in 18.2.
+        server.closeIdleConnections?.();
       }),
   };
 }
@@ -2106,10 +2070,8 @@ if (invokedAsScript) {
         process.stderr.write(`[cache-fix] successor spawn failed (${err?.code || err?.message})\n`);
       }
     }
-    // AT THE NET LAYER, so the announcement below is true and nothing is severed
-    // to make it true. `close` above carries the discrimination; the sweep this
-    // skips is run there, once, behind the flush.
-    active.server?._unbind?.();
+    // Unbinds at once, so the announcement below is true.
+    active.server.close?.();
     // SAY WHO STARTED THE SUCCESSOR. The holder reads this line as "reclaim the
     // port and spawn", so a proxy that already spawned must say so or the two
     // of us put two proxies on one socket — measured, one extra per deploy:
