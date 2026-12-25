@@ -1367,11 +1367,10 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
 
     it("a draining proxy does not take its holder's later stop for a death", async () => {
       const reply = await endlessReply();
-      let advertised = 0, ownCase, stderr = "";
+      let port = 0, caseId, stderr = "";
       try {
-        await withHeldPort(async ({ get, proxyPid, launcher, exited, port, caseId }) => {
-          advertised = port;
-          ownCase = caseId;
+        await withHeldPort(async ({ get, proxyPid, launcher, exited, ...held }) => {
+          ({ port, caseId } = held);
           launcher.stderr.on("data", (d) => { stderr += d; });
           const drainer = proxyPid();
           assert.ok(drainer, "no proxy child, so there is nothing to drain");
@@ -1394,8 +1393,8 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       } finally {
         reply.close();
         // All in one pass, again until none is left: a holder killed first would be healed by its proxy.
-        for (let i = 0; advertised && i < 10; i++) {
-          const left = sweepTargets([advertised], ownCase);
+        for (let i = 0; port && i < 10; i++) {
+          const left = sweepTargets([port], caseId);
           if (!left.length) break;
           for (const p of left) { try { process.kill(Number(p), "SIGKILL"); } catch {} }
           await sleep(200);
