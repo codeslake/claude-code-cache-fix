@@ -589,11 +589,10 @@ describe("holder handover (SIGUSR2)", () => {
       }
     }
   });
-  // THE SELF-HEAL'S EXIT CONDITION MUST WORK WITHOUT /proc. successorServing()
-  // read /proc/net/tcp and nothing else, so on a mac it answered "no successor"
-  // forever and the outgoing proxy waited out its whole 30s ceiling instead of
-  // leaving once the replacement served. Two of our three machines are macs, so
-  // the Linux-only path was the exception, not the rule.
+  // successorServing() must work without /proc. It read /proc/net/tcp and
+  // nothing else, so on a mac it answered "no successor" forever. The self-heal
+  // no longer exits on it (it asks /health). Two of our three machines are
+  // macs, so the Linux-only path was the exception, not the rule.
   //
   // Driven through the REAL export rather than a stand-in, and with /proc made
   // unreadable on purpose, so the case exercises the fallback on Linux too —
@@ -850,10 +849,10 @@ describe("holder handover (SIGUSR2)", () => {
     //   gap-relay.mjs                      the standby
     //   proxy/server.mjs                   the proxy
     // and successorServing() excludes only process.pid. So the orphaned
-    // proxy's "keep serving until the successor is up" poll is satisfied on
-    // its FIRST 100 ms tick by the standby that was already there, and it
-    // exits while the replacement holder is still booting — reopening exactly
-    // the unowned-port window the wait was written to close.
+    // proxy's "keep serving until the successor is up" poll, which then asked
+    // this function, was satisfied on its FIRST 100 ms tick by the standby
+    // that was already there, and it exited while the replacement holder was
+    // still booting: the unowned-port window the wait was written to close.
     //
     // A foreign listener stands in for that here: the question the function
     // must answer is "is a SUCCESSOR PROXY serving", and holding the socket is

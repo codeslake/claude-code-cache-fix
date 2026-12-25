@@ -719,7 +719,7 @@ function relaysOn(port, except) {
   const pids = out.trim().split("\n").map(Number)
     .filter((p) => Number.isInteger(p) && p > 1 && !except.includes(p) && p !== process.pid);
   let rows = "";
-  try { if (pids.length) rows = probe("ps", ["-p", pids.join(","), "-o", "pid=,command="]); }
+  try { if (pids.length) rows = probe("ps", ["-ww", "-p", pids.join(","), "-o", "pid=,command="]); }
   catch (e) { if (couldNotLook(e)) failed = e; }
   const relays = [...rows.matchAll(/^ *(\d+) .*\/bin\/gap-relay\.mjs(?:\s|$)/gm)].map((m) => Number(m[1]));
   return { relays, failed };
@@ -1482,10 +1482,10 @@ function holdPort(rest) {
         // CACHE_FIX_HELD_PORT is the BOUND port, for the same reason as the
         // fingerprint above: the child's self-heal reads it as the advertised
         // address, so telling it "0" makes a respawn take a DIFFERENT ephemeral
-        // port and strand every session on the one actually being served. And
-        // successorServing("0") can never answer, so the handover exit condition
-        // is dead too. Measured with CACHE_FIX_PROXY_PORT=0 before this line
-        // changed: bound 43557, child told 0.
+        // port and strand every session on the one actually being served. Nor
+        // can the self-heal's /health probe reach port 0. Measured with
+        // CACHE_FIX_PROXY_PORT=0 before this line changed: bound 43557, child
+        // told 0.
         // THE BIND WE ACTUALLY HOLD, not a hardcoded loopback. bindAddr() is
         // "127.0.0.1" whenever CACHE_FIX_PROXY_BIND is unset, so the default
         // case is byte-identical; what changes is the configured one. The child

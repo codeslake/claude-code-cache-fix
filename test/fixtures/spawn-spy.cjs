@@ -2,6 +2,8 @@
 // spawns a real `run-service`, which the test must neither start nor leave
 // behind: this reports the spawn's stdio and handover env on stderr and returns
 // a stub, so what the proxy ASKED for is read instead of what a holder did.
+// With SPY_SUCCESSOR, that script is run in the holder's place, with the spawn's
+// own options.
 //
 // SPY_BUSY: a SIGWINCH then keeps this process's JS busy until its holder is gone
 // (it never returns to the loop), so a signal sent meanwhile is still unread when
@@ -12,7 +14,9 @@ cp.spawn = (cmd, args, opts) => {
   if (!/claude-via-proxy\.mjs$/.test(String(args?.[0]))) return real(cmd, args, opts);
   process.stderr.write(`SPAWN ${JSON.stringify({
     stdio: opts.stdio, handover: opts.env.CACHE_FIX_HOLDER_HANDOVER, fds: opts.env.LISTEN_FDS })}\n`);
-  return { unref() {} };
+  if (process.env.SPY_SUCCESSOR) return real(cmd, [process.env.SPY_SUCCESSOR], opts);
+  // What the heal reads off a child that started: without a pid it keeps its tick.
+  return { pid: process.pid, on() {}, unref() {} };
 };
 // The proxy imports `spawn` by name, which is a snapshot until this refreshes it.
 require("node:module").syncBuiltinESMExports();

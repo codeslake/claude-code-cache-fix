@@ -1352,6 +1352,7 @@ export async function startProxy(options = {}) {
     // so this is the whole question. It read `listenFd !== null && listenFd === 3`
     // — two conjuncts for one fact, the first unable to be false when the second
     // is true. That shape is what made the original bug readable as correct.
+    // The self-heal clears it once a new holder has the socket.
     inheritedSocket: listenFd === 3,
     close: () =>
       new Promise((resolve, reject) => {
@@ -1561,9 +1562,6 @@ if (invokedAsScript) {
 // a second. Gated on being spawned by the holder (CACHE_FIX_PROXY_PORT=0 is how
 // it tells the child to take an ephemeral port), so a proxy an operator runs
 // directly from a shell is never killed by its parent exiting.
-// Is a DIFFERENT process serving the advertised port? Used only while handing
-// over to a replacement holder: we still hold the socket, so "is the port up"
-// would answer yes about ourselves. Ownership by pid is the question.
 // scheme://host:port of a hop URL, with any credentials dropped. Empty for
 // anything unparseable, so a malformed value publishes nothing rather than
 // itself — and empty for anything that is not http(s), because `URL` reads
@@ -1636,6 +1634,7 @@ function isProxyPid(pid) {
   } catch { return false; }
 }
 
+// Not the self-heal's exit test: a successor holds the socket before it accepts.
 export function successorServing(port) {
   // The /proc attempt is skippable so the lsof path below can be exercised on a
   // machine that HAS /proc. Without it the fallback is only reachable by running
@@ -1668,10 +1667,8 @@ export function successorServing(port) {
         if (m && inodes.has(m[1]) && isProxyPid(p)) return true;
       }
     }
-  } catch { /* no /proc: ask lsof below instead of waiting out the ceiling */ }
-  // MACS HAVE NO /proc, and this is the self-heal's exit condition — without an
-  // answer it returns false forever and the outgoing proxy waits out its whole
-  // 30s ceiling instead of leaving as soon as the successor serves. Two of our
+  } catch { /* no /proc: ask lsof below */ }
+  // MACS HAVE NO /proc: without this it returns false forever there. Two of our
   // three machines are macs, so the Linux-only path was the exception rather
   // than the rule. The launcher already reaches for lsof one file over, for
   // exactly this reason and with that reason written down.
@@ -1694,7 +1691,7 @@ export function successorServing(port) {
     // unowned port behind.
     // BOUNDED, for the same reason the launcher's probes are: `lsof` costs what
     // the process table costs, and this runs on a user's machine. A timeout is
-    // safe here because the catch below already falls back to the ceiling.
+    // safe here because the catch below answers "no successor".
     // SIGKILL because a probe wedged on a sick box will not honour SIGTERM.
     //
     // READ ONCE, AT LOAD, like the launcher's PROBE_TIMEOUT_MS — see the const
@@ -1713,8 +1710,34 @@ export function successorServing(port) {
       const pid = Number(line);
       if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && isProxyPid(pid)) return true;
     }
-  } catch { /* lsof absent or nobody listening: the ceiling is the fallback */ }
+  } catch { /* lsof absent or nobody listening: no successor */ }
   return false;
+}
+
+// Whether a proxy other than us answers on the port. We accept on the same
+// socket, so an answer on a connection our server took is our own.
+function otherProxyAnswers(server, port) {
+  // Still booting: with no server to watch, our own answer would pass for another's.
+  if (!server) return false;
+  return new Promise((resolve) => {
+    const taken = new Set();
+    const note = (s) => taken.add(s.remotePort);
+    server.on("connection", note);
+    // A wildcard bind is dialled at its loopback.
+    const host = { "0.0.0.0": "127.0.0.1", "::": "::1" }[config.bind] || config.bind;
+    let answered = false;
+    http.get({ host, port, path: "/health", agent: false, timeout: 1_000 }, (res) => {
+      const from = res.socket.localPort;
+      let body = "";
+      res.on("data", (d) => { body += d; }).on("end", () => {
+        // The gap relay answers 503 too, and it is no successor.
+        answered = !taken.has(from) && (res.statusCode === 200 ||
+          (res.statusCode === 503 && body.includes('"status":"degraded"')));
+      });
+    }).on("timeout", function () { this.destroy(); })
+      .on("error", () => {})
+      .on("close", () => { server.off("connection", note); resolve(answered); });
+  });
 }
 
 // stdout/stderr belong to the SUPERVISOR, and it can die first.
@@ -1878,6 +1901,8 @@ function exitWithParent(getActive) {
         });
         next.unref();
         if (!next.pid) return;
+        // The new holder puts its own proxy on it, so a stop asks for none.
+        if (adopt) a.inheritedSocket = false;
         // ONE SUCCESSOR AT A TIME. Cleared here, not after the wait below: the
         // wait can run past the next 1s tick, and a tick that fires while we
         // are already waiting for THIS successor would spawn a second one
@@ -1890,22 +1915,20 @@ function exitWithParent(getActive) {
         // idle waiting to die. We already hold the socket; there is no reason
         // to stop answering with it before someone else can.
         //
-        // Poll, do not guess a delay: a boot takes what it takes, and a fixed
-        // sleep is either an outage or a stall. When the new holder's proxy has
-        // the port, our own accept attempts stop winning connections and we can
-        // go. Bounded so a successor that never starts cannot pin us forever —
-        // at the ceiling we exit anyway and the holder's own restart ladder
-        // takes over, which is the pre-existing behaviour.
+        // Ask the port, do not guess a delay: we go once another proxy has
+        // answered on it. Bounded so a successor that never answers cannot pin
+        // us forever: at the ceiling we leave anyway and the holder's own
+        // restart ladder takes over, which is the pre-existing behaviour.
         const until = Date.now() + 30_000;
-        const wait = setInterval(() => {
-          if (Date.now() < until && !successorServing(advertised)) return;
-          clearInterval(wait);
+        (async () => {
+          while (Date.now() < until && !(await otherProxyAnswers(getActive()?.server, advertised))) {
+            await new Promise((r) => setTimeout(r, 100).unref());
+          }
           // THROUGH shutdown(), NOT process.exit: exit cut every stream this proxy
           // still carried the moment the successor served (measured, 4 SIGKILLs of
           // the holder: cut every run, 1.4-1.6 s after). SIGHUP drains them uncapped.
           process.kill(process.pid, "SIGHUP");
-        }, 100);
-        wait.unref();
+        })();
         return;
       } catch (e) {
         process.stderr.write(`[cache-fix] holder died and the respawn failed: ${e.message}\n`);
