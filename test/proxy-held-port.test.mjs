@@ -14,7 +14,7 @@ import { tmpdir, availableParallelism } from "node:os";
 import { join, dirname } from "node:path";
 
 import { sourceFingerprintSync } from "../proxy/source-fingerprint.mjs";
-import { DEAD_HOP, HOP_ENV, OURS, armLineage, cmdOf, freePort as takePort, hit, listeners, onPorts, privateConfigDir, reapStamped, stamped, sweepTargets, triesWithin, verdict } from "./proc-helpers.mjs";
+import { DEAD_HOP, HOP_ENV, OURS, armLineage, cmdOf, freePort as takePort, hit, listeners, onPorts, pollFor, privateConfigDir, reapStamped,stamped, sweepTargets, triesWithin, verdict } from "./proc-helpers.mjs";
 
 process.env.CLAUDE_CONFIG_DIR = privateConfigDir();
 
@@ -364,11 +364,11 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {}, port: ta
   // and Number(undefined) are both 0.
   // THE PROXY child. A holder also parents a standby relay, so the first pid is
   // not reliably the one a case means to kill.
-  const proxyPid = () => {
+  const proxyPid = (besides) => {
     let out = "";
     try { out = execFileSync("pgrep", ["-P", String(launcher.pid)]).toString(); } catch { return 0; }
     const pid = Number(out.trim().split("\n").filter(Boolean)
-      .find((q) => /server\.mjs/.test(cmdOf(q))));
+      .find((q) => Number(q) !== besides && /server\.mjs/.test(cmdOf(q))));
     return Number.isInteger(pid) && pid > 1 ? pid : 0;
   };
   const killProxy = () => {
@@ -1324,6 +1324,82 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // when two servers survived a run.
         if (drainer > 1) { try { process.kill(drainer, "SIGKILL"); } catch {} }
         upstream.close();
+      }
+    });
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    // A reply that never ends, and the count of its chunks that got through the proxy.
+    const endlessReply = async () => {
+      const upstream = http.createServer((q, r) => {
+        q.resume();
+        r.writeHead(200, { "content-type": "text/event-stream" });
+        let i = 0;
+        const t = setInterval(() => { try { r.write(`data: ${++i}\n\n`); } catch {} }, 50);
+        r.on("close", () => clearInterval(t));
+      });
+      await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+      let req;
+      const reply = {
+        chunks: 0,
+        upstream: `http://127.0.0.1:${upstream.address().port}`,
+        async open(port) {
+          req = http.request(
+            { host: "127.0.0.1", port, path: "/v1/messages", method: "POST",
+              headers: { "content-type": "application/json" } },
+            (res) => { res.on("data", () => { reply.chunks++; }); res.on("error", () => {}); });
+          req.on("error", () => {});
+          req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
+          // Long, because the upstream shares this process with sibling cases' lsof calls.
+          await pollFor(() => reply.chunks > 0 || null, 45_000, "premise: the reply never started streaming");
+        },
+        moves(stopped) {
+          const late = reply.chunks;
+          return pollFor(() => reply.chunks > late || null, 10_000, stopped);
+        },
+        close() {
+          req?.destroy();
+          upstream.closeAllConnections();
+          upstream.close();
+        },
+      };
+      return reply;
+    };
+
+    it("a draining proxy does not take its holder's later stop for a death", async () => {
+      const reply = await endlessReply();
+      let advertised = 0, ownCase, stderr = "";
+      try {
+        await withHeldPort(async ({ get, proxyPid, launcher, exited, port, caseId }) => {
+          advertised = port;
+          ownCase = caseId;
+          launcher.stderr.on("data", (d) => { stderr += d; });
+          const drainer = proxyPid();
+          assert.ok(drainer, "no proxy child, so there is nothing to drain");
+          await reply.open(port);
+          process.kill(drainer, "SIGTERM"); // what the deploy watcher sends
+          await pollFor(() => proxyPid(drainer) || null, 30_000, "premise: the holder never started a next proxy");
+          await assertServes(get, "premise: the holder's next proxy never served");
+          await sleep(1_000); // ticks with the successor up
+          launcher.kill("SIGTERM");
+          assert.ok(await Promise.race([exited, sleep(20_000)]), "premise: the holder never stopped");
+          await sleep(3_000); // ticks with the holder gone
+
+          assert.doesNotMatch(stderr, /holder died/, "the draining proxy read a stop as its holder's death");
+          assert.deepEqual(sweepTargets([port], caseId).filter((p) => /run-service/.test(cmdOf(p))), [],
+            "the service that was just stopped was started again");
+          await reply.moves(`the reply stopped at ${reply.chunks} chunks. stderr:\n${stderr}`);
+        }, { subcommand: "run-service",
+             extraEnv: { CACHE_FIX_PROXY_UPSTREAM: reply.upstream,
+                         CACHE_FIX_SELF_HEAL: "on", CACHE_FIX_SELF_HEAL_MS: "100" } });
+      } finally {
+        reply.close();
+        // All in one pass, again until none is left: a holder killed first would be healed by its proxy.
+        for (let i = 0; advertised && i < 10; i++) {
+          const left = sweepTargets([advertised], ownCase);
+          if (!left.length) break;
+          for (const p of left) { try { process.kill(Number(p), "SIGKILL"); } catch {} }
+          await sleep(200);
+        }
       }
     });
 

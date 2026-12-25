@@ -1074,16 +1074,15 @@ const HANDED_DOWN = {
 delete process.env.LISTEN_FDS;
 delete process.env.LISTEN_PID;
 
-// RELEASING IS A LINEAGE-WIDE FACT, and this guard is DEFENCE IN DEPTH rather
-// than the fix for a live defect — the first version of this comment said
-// otherwise and was wrong.
+// RELEASING IS A LINEAGE-WIDE FACT: a holder stops on the release line, so it
+// leaves before its draining child, and this guard stops that child healing.
 //
 // What was measured: nine stray holders on the work Mac were told to release and
 // nine were back on the same ports in 23 seconds. I attributed that to this
 // timer not seeing `releasing`. Re-measured afterwards and the attribution does
-// not hold: on current code the child ALWAYS dies before its holder (0 samples
+// not hold: on that code the child ALWAYS died before its holder (0 samples
 // of the reverse across 200 at 50ms), because forward() signals the child and
-// the holder only settles on its exit. The nine were 4-27h old and predate
+// the holder then settled only on its exit. The nine were 4-27h old and predate
 // today's SIGHUP handler, so SIGHUP took node's DEFAULT and killed them without
 // telling their children — the orphans then self-healed, correctly.
 //
@@ -1801,6 +1800,8 @@ function exitWithParent(getActive) {
     // longer consulted — it could not tell a dead holder from a predecessor
     // that exited on purpose.
     if (releasingPort) { clearInterval(healTick); return; }  // asked to let go: do not resurrect the lineage
+    // Looked for while the holder still lives: after a stop nothing serves, and we would start it again.
+    if (drainingUnderHolder && successorServing(advertised)) { clearInterval(healTick); return; }
     if (!heldBy || heldBy === String(process.ppid)) return;
     // A DEPLOY'S ORPHAN LOOKS THE SAME. A reload signals us and exits at once, not
     // waiting for the release, and timers run before the poll phase that reads that
@@ -1811,8 +1812,6 @@ function exitWithParent(getActive) {
     // at its old indentation so the lines it wraps stay as they were.
     setImmediate(() => {
     if (releasingPort) return;
-    // Before our successor is up we are the only orphan and carry on.
-    if (drainingUnderHolder && successorServing(advertised)) { clearInterval(healTick); return; }
     // The holder is gone and every session on this box has HTTPS_PROXY baked at
     // exec — they cannot be re-pointed, so the address must get an owner back.
     // Measured on <linux-host>: the holder died, nothing revived it, and every session
