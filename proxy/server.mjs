@@ -729,16 +729,6 @@ async function handlePassthrough(clientReq, clientRes) {
 // Appending is not automatically safe either -- it is safe here only because no
 // known reader anchors on the end of the line. A future field should ask the
 // same question rather than assume the tail is free.
-// COARSE, AND NO QUERY STRING. Two path segments, nothing after `?`: the proxy
-// sees whole request URLs and this rides a log line, so the grouping is what
-// keeps an identifier in a path out of a file that outlives the process. It also
-// bounds the cardinality -- a per-URL tally on a passthrough route would print
-// one entry per request.
-//
-// AND THE AUTHORITY, WHICH THE QUERY RULE DOES NOT COVER. A foreign absolute-form
-// target reaches handlePassthrough un-normalised, so the raw request-target
-// renders as `/http:/user:pass@host` -- a credential, in the log, from the rule
-// written to keep credentials out of it.
 // `Number(x) || fallback` is wrong in both directions for a millisecond budget:
 // it discards an explicit 0, which asks to cut now, and it passes a NEGATIVE
 // through. A negative stall budget makes `now - rec.at < stallMs` false on the
@@ -759,23 +749,12 @@ export function drainBudgetMs(raw, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+// A request target as a log line may show it: at most two path segments of plain
+// characters and bounded length, with no query string, or else "?".
 export function drainRoute(url) {
-  if (typeof url !== "string") return "?";
-  const abs = parseAbsoluteForm(url);
-  // parseAbsoluteForm knows http and https. Every other authority-first shape
-  // -- a protocol-relative `//host/path`, a scheme it does not carry, the
-  // authority-form a CONNECT sends -- would otherwise fall to the raw target
-  // and render the authority verbatim. Origin-form is a SINGLE leading slash,
-  // which is what separates `/v1/messages` from `//host/v1/messages`.
-  if (!abs && !(url.startsWith("/") && !url.startsWith("//"))) return "?";
-  const path = abs?.pathname ?? url;
-  const route = "/" + path.split("?")[0].split("/").filter(Boolean).slice(0, 2).join("/");
-  // THE SHAPE TEST ABOVE CANNOT ENFORCE THIS. `/http://user:pass@host/v1`,
-  // `/\user:pass@host/x` and a percent-encoded `//` are all a single leading
-  // slash, and `#` survives the `?` split. Judge what is about to be WRITTEN:
-  // neither character belongs in a route label, and either one means an
-  // authority or a fragment came through.
-  return /[@#]/.test(route) ? "?" : route;
+  const path = parseAbsoluteForm(url)?.pathname ?? String(url);
+  const route = path.split("?")[0].split("/", 3).join("/");
+  return /^\/(?:[\w.~-]{1,64}(?:\/[\w.~-]{0,64})?)?$/.test(route) ? route : "?";
 }
 
 export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000, why = "", routes = "", quiet = "", owedAtStart = null) {
@@ -857,6 +836,8 @@ export function createProxyServer() {
     // the second request on a keep-alive connection starts nonzero.
     res._bornAt = Date.now();
     res._bornBytes = res.socket?.bytesWritten ?? 0;
+    // The last write, from arrival on: a forced close reports the silence since.
+    res._wroteAt = Date.now();
     res.on("close", () => live.delete(res));
     res.on("finish", () => {
       const s = req.socket;
@@ -878,16 +859,19 @@ export function createProxyServer() {
                  "method:", req.method, "url:", req.url,
                  "headers:", redactHeaders(req.headers));
 
-        // Wrap res.write/res.end to log chunk-level activity when debug is on.
+        // Wrap res.write/res.end to stamp the last write, and to log chunk-level
+        // activity when debug is on.
         // These are sync monkey-patches; the inner debugLog self-gates so the
         // overhead is negligible when CACHE_FIX_DEBUG is unset.
         const originalWrite = res.write;
         const originalEnd = res.end;
         res.write = function (chunk, ...args) {
+          res._wroteAt = Date.now();
           debugLog(`[PROXY -> CLAUDE] Send chunk. Size: ${chunk ? chunk.length : 0} bytes`);
           return originalWrite.apply(res, [chunk, ...args]);
         };
         res.end = function (chunk, ...args) {
+          res._wroteAt = Date.now();
           debugLog("[PROXY -> CLAUDE] Close connection (res.end)");
           return originalEnd.apply(res, [chunk, ...args]);
         };
@@ -2259,9 +2243,7 @@ if (invokedAsScript) {
       // reply from a live one, so every forced close has needed re-derivation:
       // measured once under real traffic, `0 ended on the stall test, 4 still
       // owed` was only readable as "they were streaming" by reasoning from the
-      // zero. The predicate's own record already dates each connection from its
-      // last byte, so this reports what is there rather than counting anything
-      // new. RANGE, not one per connection: the minimum answers "was ANY of
+      // zero. RANGE, not one per connection: the minimum answers "was ANY of
       // them live" and the maximum "was ANY of them stalled", and two numbers
       // cannot blow up the line the way a cut of 17 would.
       const quietMs = [];
@@ -2274,22 +2256,16 @@ if (invokedAsScript) {
         if (rec?.done) continue;
         const r = drainRoute(res.req?.url);
         routes.set(r, (routes.get(r) ?? 0) + 1);
-        // NO RECORD MEANS THE STALL LOOP NEVER RAN -- the supervised arm -- not
-        // that nothing ever moved. Dating from arrival there reports a reply's
-        // AGE as its silence: measured, `quiet 17.5s` for one delivering a chunk
-        // every 200ms, which reads as a cut that took something already dead.
-        // Resolution on that arm is the budget: a reply that stalled mid-drain
-        // reads 0, erring toward calling the cut costly rather than free.
-        const moved = (res.socket?.bytesWritten ?? 0) !== (res._bornBytes ?? 0);
-        quietMs.push(nowAt - (rec?.at ?? (moved ? nowAt : res._bornAt ?? nowAt)));
+        // The stall loop's date where it has a record. It has none on the
+        // standalone arm: there, the last write, which is arrival for a reply
+        // never written to. Read before res.end(), which stamps it again.
+        quietMs.push(nowAt - (rec?.at ?? res._wroteAt));
         try { if (res.headersSent) { res.end(); ended++; } else { res.destroy(); destroyed++; } } catch {}
       }
       const routeTally = [...routes].sort((a, b) => b[1] - a[1])
         .map(([r, n]) => `${r}=${n}`).join(" ");
-      const secs = (ms) => (ms / 1000).toFixed(1);
-      const lo = Math.min(...quietMs), hi = Math.max(...quietMs);
-      const quietTally = !quietMs.length ? ""
-        : lo === hi ? `${secs(lo)}s` : `${secs(lo)}-${secs(hi)}s`;
+      const [lo, hi] = [Math.min(...quietMs), Math.max(...quietMs)].map((ms) => (ms / 1000).toFixed(1));
+      const quietTally = !quietMs.length ? "" : lo === hi ? `${lo}s` : `${lo}-${hi}s`;
       // THE SAME EXIT CODE THE GRACEFUL PATH USES. It exits
       // `askForSuccessor ? 75 : 0`, and the comment above it says the two paths
       // must not disagree about what our exit means — but this one exited 0

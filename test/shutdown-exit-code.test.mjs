@@ -133,6 +133,8 @@ async function sseUpstream({ everyMs = 100, stallHeader = null } = {}) {
     q.resume();
     if (stallHeader && q.headers["x-fixture"] === stallHeader) return;
     r.writeHead(200, { "content-type": "text/event-stream" });
+    // A path under /api/ gets one chunk and then nothing.
+    if (q.url.startsWith("/api/")) return r.write("data: 1\n\n");
     let n = 0;
     const t = setInterval(() => { try { r.write(`data: ${++n}\n\n`); } catch {} }, everyMs);
     r.on("close", () => clearInterval(t));
@@ -186,14 +188,29 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
     // The never-answered response is live with headersSent false when the
     // watchdog fires; the x-fixture:hang request gets no reply at all, same
     // upstream, same port, as the case that keeps a moving connection alive
-    // beside a stalled one.
+    // beside a stalled one. A third, on a second route, sends one chunk and
+    // then nothing.
     const upstream = await sseUpstream({ stallHeader: "hang" });
     const { proc, port, stderr } = startProxy({
       CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
+      // So that a path other than /v1/messages is relayed, not answered 404.
+      CACHE_FIX_FORWARD_PROXY: "on",
     });
     let c;
     try {
       const p = await port;
+      let silentChunks = 0;
+      http.get(`http://127.0.0.1:${p}/api/oauth/usage?tok=SECRET`, (res) => {
+        res.on("data", () => silentChunks++);
+        res.on("error", () => {});
+      }).on("error", () => {});
+      const sent = Date.now() + 10_000;
+      while (silentChunks === 0 && Date.now() < sent) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(silentChunks > 0, "premise: the silent reply must have reached the client");
+      // Older than the never-answered request by this much, so that only its own
+      // silence can put the top of the range at 7s.
+      await new Promise((r) => setTimeout(r, 2_000));
+
       let firstLine = null, connErr = null;
       // A QUERY STRING CARRYING SOMETHING THAT MUST NOT REACH A LOG. The proxy
       // sees whole request URLs and this line is written to stderr, so the
@@ -234,18 +251,25 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       assert.equal(code, 0, "watchdog shutdown must exit 0, not 1");
       assert.ok(elapsed >= 4500, `expected the 5s watchdog path, exited after ${elapsed}ms`);
 
-      // AND THAT THE COUNT SAW IT. This is the only fixture that drives the
-      // destroy arm — headers never sent, because upstream never answered —
-      // beside a request that had already sent bytes, so `destroyed++` and
-      // `ended++` are both proven end to end in one line.
+      // AND THAT THE COUNT SAW IT. This drives the destroy arm — headers never
+      // sent, because upstream never answered — beside requests that had already
+      // sent bytes, so `destroyed++` and `ended++` are both proven end to end in
+      // one line.
       await stderrEnd(proc);
       const err = stderr();
-      assert.match(err, /cut 2 in-flight request\(s\) after 5s \(1 mid-response, 1 before headers\)/,
-        `the forced close miscounted the mix of a mid-response and a never-answered ` +
-        `request; stderr was:\n${err}`);
+      assert.match(err, /cut 3 in-flight request\(s\) after 5s \(2 mid-response, 1 before headers\)/,
+        `the forced close miscounted the mix of mid-response and never-answered ` +
+        `requests; stderr was:\n${err}`);
 
-      assert.match(err, /routes: \/v1\/messages=2/,
-        `the cut line does not name what it cut; stderr was:\n${err}`);
+      // AND WHAT THEY WERE: one still delivering, one silent since well before
+      // the stop.
+      const line = /^.*forcing close.*$/m.exec(err)[0];
+      const [, lo, hi = lo] = / quiet (\d+\.\d)(?:-(\d+\.\d))?s /.exec(line) ?? [];
+      assert.ok(Number(lo) < 2, `no reply reads as still delivering: ${line}`);
+      assert.ok(Number(hi) >= 7, `the reply that sent and then stalled does not read as silent: ${line}`);
+      assert.match(line, / routes: \/v1\/messages=2 \/api\/oauth=1, owed 3 at the start$/,
+        `the cut line does not name what it cut and what was owed: ${line}`);
+      assert.doesNotMatch(err, /SECRET/, `a query string reached the log: ${err}`);
       assert.doesNotMatch(err, /SHOULD-NOT-APPEAR/,
         "the route tally wrote the QUERY STRING into a log — this proxy sees whole " +
         "request URLs, so the grouping is what keeps an identifier in a path out of " +
@@ -1352,11 +1376,21 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       "/%2F%2Fuser:hunter2@example.test/x",
       "/;user:hunter2@example.test/x",
       "/v1/messages#tok=hunter2",
+      // A host, a password and an encoded query carry none of `@` and `#`.
+      "/http://example.test/v1",
+      "/http://user:hunter2?x@example.test/",
+      "/%2F%2Fuser:hunter2%40example.test/x",
+      "/v1/messages%3Ftok=SECRET",
+      `/${"a".repeat(65)}`,
+      "http://example.test//user/x",
     ]) {
       assert.equal(drainRoute(target), "?",
-        `an authority-first target rendered into the log: ${drainRoute(target)}`);
+        `a target that must be refused rendered into the log: ${target} -> ${drainRoute(target)}`);
     }
     assert.equal(drainRoute("/a/b/c/d"), "/a/b", "the tally must stay two segments deep");
+    assert.equal(drainRoute("/"), "/");
+    assert.equal(drainRoute("/api/claude_cli/bootstrap?x=1"), "/api/claude_cli");
+    assert.equal(drainRoute(`/v1/${"a".repeat(64)}`), `/v1/${"a".repeat(64)}`);
   });
 
   it("a drain budget refuses a value that would cut live work", () => {
@@ -1629,27 +1663,31 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
     //
     // The data already exists: the predicate's own record dates each connection
     // from its last byte. This asserts the line reports it.
-    const upstream = http.createServer((q, r) => {
-      q.resume();
-      r.writeHead(200, { "content-type": "text/event-stream" });
-      r.write("data: 1\n\n");            // headers + one byte, then silence
-    });
-    await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+    //
+    // Both requests here are never answered, so their silence dates from
+    // arrival. A reply that sent and then stalled is in "does not fabricate a
+    // 200" above.
+    const upstream = await hungUpstream();
     const { proc, port, stderr } = startProxy({
-      CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
+      CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
       CACHE_FIX_DRAIN_STALL_MS: "600000",   // predicate must NOT fire; the backstop must
       CACHE_FIX_DRAIN_MS: "3000",
     });
     try {
       const p = await port;
-      const req = http.request(
-        { host: "127.0.0.1", port: p, path: "/v1/messages", method: "POST",
-          headers: { "content-type": "application/json" } },
-        (res) => { res.on("data", () => {}); res.on("error", () => {}); });
-      req.on("error", () => {});
-      req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
+      const send = () => {
+        const req = http.request(
+          { host: "127.0.0.1", port: p, path: "/v1/messages", method: "POST",
+            headers: { "content-type": "application/json" } });
+        req.on("error", () => {});
+        req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
+      };
+      send();
+      // A second one a few ms later: two silences that differ, but not in tenths.
+      await new Promise((r) => setTimeout(r, 5));
+      send();
 
-      await new Promise((r) => setTimeout(r, 600));   // let it go quiet
+      await new Promise((r) => setTimeout(r, 600));   // let them go quiet
       const exited = exitOf(proc);
       proc.kill("SIGTERM");
       await exited;
@@ -1665,13 +1703,16 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       assert.ok(!/drain (ended|destroyed)/.test(stderr()),
         `the predicate ended it, so no connection was OWED: ${line}`);
 
-      assert.match(line, /quiet [0-9]+(\.[0-9]+)?s/,
+      const quiet = / quiet (\d+\.\d)(?:-\d+\.\d)?s routes: \/v1\/messages=2, owed 2 at the start$/.exec(line);
+      assert.ok(Number(quiet?.[1]) >= 5,
         "a backstop must say how long each owed connection had been quiet -- " +
         "without it, `N still owed` cannot distinguish a stalled reply from a " +
         `live one and every backstop needs re-derivation. Got: ${line}`);
+      assert.doesNotMatch(line, / quiet (\d+\.\d)-\1s /,
+        `one value in tenths was printed as a range: ${line}`);
     } finally {
       try { proc.kill("SIGKILL"); } catch {}
-      upstream.close();
+      await upstream.close();
     }
   });
 
@@ -2028,8 +2069,8 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
 
   // `quiet` IS THE FIELD THAT SAYS WHETHER A CUT MATTERED, so it must not report
   // a live reply as silent. The stall loop runs on the handover arm only; with no
-  // record the forced close dates a connection from ARRIVAL, which is its whole
-  // age rather than the time it had been silent.
+  // record the forced close dates a connection from its last write, not from
+  // ARRIVAL, which is its whole age rather than the time it had been silent.
   it("a forced close reports silence, not the age of the request", async () => {
     const upstream = http.createServer((q, r) => {
       q.resume();
