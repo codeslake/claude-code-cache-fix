@@ -1652,9 +1652,8 @@ export function successorServing(port) {
     // NO MATCH IS NOT AN ANSWER — fall through to the lsof branch below.
     // /proc/net/tcp is IPv4-ONLY; an IPv6 listener lives in /proc/net/tcp6, so
     // with CACHE_FIX_PROXY_BIND=::1 (or a proxy on ::) this found nothing and
-    // reported "no successor", and the handover wait burned its full 30s
-    // ceiling every time. Same defect class as the macOS lsof one this branch
-    // pair already fixed: when one instrument is blind, ask the other.
+    // reported "no successor" every time. Same defect class as the macOS lsof
+    // one: when one instrument is blind, ask the other.
     if (!inodes.size) throw new Error("no IPv4 listener on this port; try lsof");
     for (const p of readdirSync("/proc")) {
       if (!/^\d+$/.test(p) || Number(p) === process.pid) continue;
@@ -1668,21 +1667,19 @@ export function successorServing(port) {
       }
     }
   } catch { /* no /proc: ask lsof below */ }
-  // MACS HAVE NO /proc: without this it returns false forever there. Two of our
-  // three machines are macs, so the Linux-only path was the exception rather
-  // than the rule. The launcher already reaches for lsof one file over, for
-  // exactly this reason and with that reason written down.
+  // MACS HAVE NO /proc: without an answer here this returns false forever. Two
+  // of our three machines are macs, so the Linux-only path was the exception
+  // rather than the rule. The launcher already reaches for lsof one file over,
+  // for exactly this reason and with that reason written down.
   //
   // Same question, different instrument: is any OTHER pid listening here.
   try {
     // BY PORT, like the /proc branch above — not by 127.0.0.1. The two branches
     // answered the same question differently: /proc matches on the port alone
     // (f[1] ends with :hexport, any local address), while this one pinned the
-    // loopback literal. So on a mac — the only platform that reaches this
-    // branch, and two of our three machines — a proxy bound anywhere else
-    // matched nothing, successorServing() returned false forever, and the
-    // outgoing proxy waited out its whole 30s ceiling on every handover
-    // instead of leaving as soon as its successor served.
+    // loopback literal. So on a mac (the only platform that reaches this
+    // branch, and two of our three machines) a proxy bound anywhere else
+    // matched nothing and successorServing() returned false forever.
     //
     // Matching /proc, rather than teaching /proc the address: a wildcard
     // listener (0.0.0.0) serves loopback traffic but does NOT match an
@@ -1690,13 +1687,12 @@ export function successorServing(port) {
     // the one that errs toward "a successor exists" would let a proxy leave an
     // unowned port behind.
     // BOUNDED, for the same reason the launcher's probes are: `lsof` costs what
-    // the process table costs, and this runs on a user's machine. A timeout is
-    // safe here because the catch below answers "no successor".
+    // the process table costs, and this runs on a user's machine.
     // SIGKILL because a probe wedged on a sick box will not honour SIGTERM.
     //
     // READ ONCE, AT LOAD, like the launcher's PROBE_TIMEOUT_MS — see the const
     // near the top of this file. It was read from process.env on every call,
-    // inside a 100 ms setInterval, while the launcher snapshots at import: the
+    // while the launcher snapshots at import: the
     // same knob then meant two different things in the two layers the moment
     // anything mutated the env mid-run. The two copies of these three values
     // are deliberate (no module is shared between bin/ and proxy/, and one
@@ -1710,7 +1706,7 @@ export function successorServing(port) {
       const pid = Number(line);
       if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && isProxyPid(pid)) return true;
     }
-  } catch { /* lsof absent or nobody listening: no successor */ }
+  } catch { /* lsof absent or nobody listening */ }
   return false;
 }
 

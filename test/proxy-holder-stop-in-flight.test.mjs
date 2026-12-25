@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join } from "node:path";
-import { armLineage, cmdOf, freePort as takePort, listeners, privateConfigDir, probeHealth as probe, reapStamped, sweepTargets } from "./proc-helpers.mjs";
+import { armLineage, cmdOf, freePort as takePort, listeners, privateConfigDir, probeHealth as probe, reapPort, reapStamped } from "./proc-helpers.mjs";
 import { exitWithin, withDeadline } from "./child-deadline.mjs";
 
 process.env.CLAUDE_CONFIG_DIR = privateConfigDir();
@@ -140,22 +140,6 @@ const bootHolder = async (upstream, launcher, extraEnv = {}) => {
     assert.fail(`the holder never came up, so nothing was measured: ${holder.log.slice(-300)}`);
   }
   return holder;
-};
-
-// WHAT A HOLDER SIGKILL OR A RELOAD LEAVES BEHIND is nobody's child, so nothing
-// else reaps it. Holders FIRST, then the rest in the same pass: a proxy whose
-// holder just died spawns a replacement on its next tick, and this must outrun
-// it. Only what is on OUR port and ours: this runner's own child or a process
-// carrying its lineage tag (proc-helpers sweepTargets()), never a neighbour's
-// launcher that was handed the same number after it was let go.
-const reapPort = async (port) => {
-  for (let i = 0; i < 5; i++) {
-    const owners = sweepTargets([port]).sort((a, b) =>
-      /run-service/.test(cmdOf(b)) - /run-service/.test(cmdOf(a)));
-    if (!owners.length) break;
-    for (const o of owners) { try { process.kill(Number(o), "SIGKILL"); } catch { } }
-    await sleep(300);
-  }
 };
 
 // WHETHER THE PORT IS STILL THIS HOLDER'S TO CLEAR. It is while the holder is

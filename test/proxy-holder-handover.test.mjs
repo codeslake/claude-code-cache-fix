@@ -46,8 +46,8 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { DEAD_HOP, OURS, armLineage, cmdOf, freePort as takePort, listeners, privateConfigDir, probeHealth as probe, reapStamped, sweepTargets, waitForHolder } from "./proc-helpers.mjs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DEAD_HOP, OURS, armLineage, cmdOf, freePort as takePort, listeners, onPort, privateConfigDir, probeHealth as probe, reapStamped, sweepTargets, waitForHolder } from "./proc-helpers.mjs";
 
 process.env.CLAUDE_CONFIG_DIR = privateConfigDir();
 
@@ -101,6 +101,26 @@ async function past503(get, budgetMs) {
     after = await get();
   }
   return after;
+}
+
+// Preloaded into the carrying case's processes; only a standby relay writes. Its
+// stderr is ignored and it is not our child, so this is what says how it left.
+// "up" with no signal and no exit after it is a SIGKILL, or it still runs.
+function traceStandby() {
+  if (process.env.CACHE_FIX_STANDBY !== "1") return;
+  const note = (s) => require("node:fs").appendFileSync(`${__filename}.log`, `${process.pid} ${s}\n`);
+  const write = process.stderr.write;
+  process.stderr.write = function (s, ...rest) { note(String(s).trimEnd()); return write.call(this, s, ...rest); };
+  process.on("uncaughtExceptionMonitor", (e) => note(e.stack));
+  process.on("exit", (code) => note(`exit ${code}`));
+  for (const sig of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+    process.on(sig, function seen() {
+      note(sig);
+      // Nobody else listens: give the signal its default action back.
+      if (process.listenerCount(sig) === 1) { process.off(sig, seen); process.kill(process.pid, sig); }
+    });
+  }
+  note("up");
 }
 
 describe("the wait for the 200 after a self-heal", () => {
@@ -632,6 +652,12 @@ describe("holder handover (SIGUSR2)", () => {
                      "CACHE_FIX_FALLBACK_PROXIES"]) delete env[k];
     // A port nobody listens on, which is what a stopped privoxy leaves behind.
     if (deadHop) env.CACHE_FIX_FALLBACK_PROXIES = DEAD_HOP;
+    const dir = mkdtempSync(join(tmpdir(), "ccf-standby-"));
+    const trace = join(dir, "trace.cjs");
+    writeFileSync(trace, `(${traceStandby})();`);
+    env.NODE_OPTIONS = `${env.NODE_OPTIONS || ""} --require ${JSON.stringify(trace)}`;
+    const standby = () => `Standby: ${JSON.stringify(existsSync(`${trace}.log`)
+      ? readFileSync(`${trace}.log`, "utf8") : "never booted")}; on the port now: ${JSON.stringify(onPort(port))}`;
     // STDERR KEPT. The launcher writes "standby relay gone (…)" precisely for
     // this case, and discarding it made "the standby never spawned" and "the
     // standby never armed" produce the same message — one flake here was
@@ -672,7 +698,7 @@ describe("holder handover (SIGUSR2)", () => {
       // the case cannot tell "it never armed" from "it was never spawned".
       assert.ok(listeners(port).some((p) => /gap-relay/.test(cmdOf(p))),
         `no standby relay is on the port before the kill, so nothing could survive it. ` +
-        `Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
+        `${standby()}. Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
       for (const p of doomed) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
 
       // The standby polls before it arms, so give it the window it asks for.
@@ -684,8 +710,8 @@ describe("holder handover (SIGUSR2)", () => {
       }
       assert.equal(got, "pong",
         "with the holder and the proxy both dead the address stopped carrying — a live " +
-        `session whose HTTPS_PROXY points here has nowhere else to go. Launcher stderr: ` +
-        JSON.stringify(err.slice(-300)));
+        `session whose HTTPS_PROXY points here has nowhere else to go. ${standby()}. ` +
+        `Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
       try {
@@ -694,6 +720,7 @@ describe("holder handover (SIGUSR2)", () => {
         for (const p of sweepTargets([port])) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
       } finally {
         await new Promise((r) => origin.close(r));
+        rmSync(dir, { recursive: true, force: true });
       }
     }
   });

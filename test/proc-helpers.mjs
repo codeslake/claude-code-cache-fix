@@ -409,6 +409,25 @@ export const orphanTargets = (ports) => {
   return held.filter((_, i) => !live.has(ppids[i]));
 };
 
+// WHAT A HOLDER SIGKILL OR A RELOAD LEAVES BEHIND is nobody's child, so it is found by
+// port, among sweepTargets() only. Holders FIRST, then the rest in the same pass: a proxy
+// whose holder just died spawns a replacement on its next tick, and this must outrun it.
+export function sweepPort(port) {
+  const holds = (p) => /run-service/.test(cmdOf(p));
+  const found = sweepTargets([port]).sort((a, b) => holds(b) - holds(a));
+  for (const p of found) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
+  return found.length;
+}
+
+// A case's reap. The port leaves `ports`, what the file's exit hook sweeps, once a look
+// finds nothing.
+export async function reapPort(port, ports) {
+  for (let i = 0; i < 5; i++) {
+    if (!sweepPort(port)) return ports?.delete(port);
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
 // A HOP THAT STAYS DEAD. A freePort() number is only free until the next asker,
 // and a neighbouring file asks constantly, so a case that walks a chain for 2.5 s
 // can find a listener on the address it meant as unreachable. Port 1 is not a

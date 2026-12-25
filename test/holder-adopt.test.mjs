@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { HOP_ENV, cmdOf, privateConfigDir, sweepTargets } from "./proc-helpers.mjs";
+import { HOP_ENV, cmdOf, privateConfigDir, reapPort, sweepPort } from "./proc-helpers.mjs";
 
 process.env.CLAUDE_CONFIG_DIR = privateConfigDir();
 
@@ -30,7 +30,7 @@ const spawned = [], ports = new Set();
 const track = (p) => { spawned.push(p); return p; };
 process.on("exit", () => {
   for (const p of spawned) if (p.exitCode === null && p.signalCode === null) { try { p.kill("SIGKILL"); } catch { } }
-  for (const port of ports) for (const p of sweepTargets([port])) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
+  ports.forEach(sweepPort);
 });
 
 // `script` is a symlink to the launcher, so the command line the scan reads is
@@ -60,13 +60,7 @@ async function adopt(script, { env: extra = {}, alongside = [] } = {}) {
 // ours is still on this port.
 async function reap({ holder, port, others }) {
   for (const p of [holder, ...others]) { try { p.kill("SIGKILL"); } catch { } }
-  for (let i = 0; i < 3; i++) {
-    const left = sweepTargets([port]);
-    if (!left.length) break;
-    for (const p of left) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
-    await sleep(300);
-  }
-  ports.delete(port);   // freed: the exit hook sweeps only ports whose case aborted before here
+  await reapPort(port, ports);
 }
 
 const health = (port) => new Promise((r) => {
@@ -139,9 +133,11 @@ describe("a holder adopting a dead holder's socket", () => {
     const bin = join(scratch, "owed");
     mkdirSync(bin);
     const lsof = execFileSync("sh", ["-c", "command -v lsof"], { encoding: "utf8" }).trim();
-    // Fails until the release is done, so no look can succeed before it.
+    // The first look stays open until `go`, so the retries are timed from there and
+    // not from the boot. Every look fails until the release is done.
     writeFileSync(join(bin, "lsof"),
-      `#!/bin/sh\n[ -e "${bin}/released" ] && exec "${lsof}" "$@"\n[ -e "${bin}/failed" ] || : > "${bin}/failed"\nexit 2\n`, { mode: 0o755 });
+      `#!/bin/sh\n[ -e "${bin}/released" ] && exec "${lsof}" "$@"\n[ -e "${bin}/go" ] && exit 2\n` +
+      `: > "${bin}/looking"\nuntil [ -e "${bin}/go" ] || ! kill -0 "$PPID" 2>/dev/null; do sleep 0.05; done\nexit 2\n`, { mode: 0o755 });
     const h = await adopt(join(scratch, "rel", "bin", "claude-via-proxy.mjs"),
       { env: { PATH: `${bin}:${process.env.PATH}` }, alongside: [join(scratch, "next", "bin", "gap-relay.mjs")] });
     const [relay] = h.others;
@@ -149,16 +145,18 @@ describe("a holder adopting a dead holder's socket", () => {
     let proxy = 0;
     try {
       assert.equal(await serving(h), "");
-      assert.ok(await until(() => existsSync(join(bin, "failed"))), "premise: the first look never ran");
+      assert.ok(await until(() => existsSync(join(bin, "looking"))), "premise: the first look never ran");
       // A released holder leaves on its proxy's release line, so a stopped proxy keeps it here.
       proxy = Number(execFileSync("pgrep", ["-P", String(h.holder.pid), "-f", "proxy/server.mjs"], { encoding: "utf8" }));
       assert.ok(proxy > 1, "premise: the holder has no proxy to stop");
       process.kill(proxy, "SIGSTOP");
+      // Sent while the look blocks the holder, so it is read before any retry.
       h.holder.kill("SIGHUP");
+      writeFileSync(join(bin, "go"), "");
+      const first = Date.now();
       assert.ok(await until(() => !standbysOf(h.holder.pid).length), "premise: the holder never released");
       writeFileSync(join(bin, "released"), "");
       // Looks are due 1, 3 and 7 s after the first; a late release misses them all.
-      const first = statSync(join(bin, "failed")).mtimeMs;
       assert.ok(Date.now() < first + 6_500, "premise: released too late for a repeated look");
       await sleep(first + 7_500 - Date.now());
       assert.equal(h.holder.exitCode ?? h.holder.signalCode, null, "premise: the released holder left");
